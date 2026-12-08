@@ -63,6 +63,24 @@ $dropSixQuiet = {
     Invoke-RipStep -Arg @('uninstall', '-y', 'six') -ctx $ctx | Out-Null
 }
 
+# mirror 用例的隔离：rip 支持 RIP_MIRRORS_FILE（整条路径），用例把它指到自己 {TMP} 下的
+# 临时文件，运行期间完全不碰用户真实 mirrors.json，也不需要 teardown 还原。
+# $ctx.Mirrors（真实路径）只用于「真实文件 sha256 前后一致」这类硬断言。
+$mirEnv = @{ 'RIP_MIRRORS_FILE' = '{TMP}\mirrors.json' }
+
+# 在用例的临时 store 里预置一个源；失败就抛给用例
+function Add-TempMirror {
+    param($ctx, [string]$name, [string]$url, [int]$prio = 5)
+    $r = Invoke-RipStep -Arg @('mirror', 'add', $name, $url, '--priority', [string]$prio) -ctx $ctx
+    if ($r.rc -ne 0) { throw ('setup mirror add ' + $name + ' rc=' + $r.rc) }
+}
+
+# 记下真实文件的 sha256，validate 里比一次前后是否一致
+$snapRealSha = {
+    param($ctx)
+    if (Test-Path -LiteralPath $ctx.Mirrors) { $ctx.RealSha = (Get-FileHash -LiteralPath $ctx.Mirrors -Algorithm SHA256).Hash }
+}
+
 function Get-RipCases {
     return @(
 
@@ -191,6 +209,168 @@ function Get-RipCases {
                 return ''
             })
 
+        # ---- mirror 子命令（离线；一律用 $mirEnv 把 store 指到用例自己的临时文件）----
+        (New-Case -Name 'help_mirror_cmd' -Arg @('--help') `
+            -Expect @('(?m)^\s{2}mirror\s{2,}Manage package index mirrors') `
+            -Validate {
+                param($ctx, $out)
+                $ls = $out -split "`r?`n"
+                $st = -1
+                for ($i = 0; $i -lt $ls.Count; $i++) { if ($ls[$i].Trim() -eq 'Commands:') { $st = $i; break } }
+                if ($st -lt 0) { return 'no Commands: section in --help' }
+                $names = @()
+                for ($i = $st + 1; $i -lt $ls.Count; $i++) {
+                    if ($ls[$i].Trim() -eq '') { break }
+                    if ($ls[$i] -match '^\s{2}(\S+)\s{2,}') { $names += $Matches[1] }
+                }
+                if ($names.Count -ne 19) { return ('subcommand count ' + $names.Count + ', expect 19') }
+                if ($names -notcontains 'mirror') { return 'mirror not in command list' }
+                return ''
+            })
+
+        (New-Case -Name 'help_mirror_subcmd' -Arg @('help', 'mirror') `
+            -Expect @('(?i)usage', '(?m)^\s{2}list\s{2,}', '(?m)^\s{2}add\s{2,}', '(?m)^\s{2}remove\s{2,}',
+                '(?m)^\s{2}enable\s{2,}', '(?m)^\s{2}disable\s{2,}', '(?m)^\s{2}use\s{2,}',
+                '(?m)^\s{2}test\s{2,}', '(?m)^\s{2}current\s{2,}'))
+
+        (New-Case -Name 'mirror_help_flag' -Arg @('mirror', '--help') `
+            -Expect @('(?i)usage', '(?m)^\s{2}list\s{2,}', '(?m)^\s{2}add\s{2,}', '(?m)^\s{2}remove\s{2,}',
+                '(?m)^\s{2}enable\s{2,}', '(?m)^\s{2}disable\s{2,}', '(?m)^\s{2}use\s{2,}',
+                '(?m)^\s{2}test\s{2,}', '(?m)^\s{2}current\s{2,}'))
+
+        (New-Case -Name 'mirror_list_table' -Arg @('mirror', 'list') `
+            -Env $mirEnv `
+            -Expect @('(?m)^Name\s+URL\s+Priority\b', '(?m)^pypi\s+https://pypi\.org/simple\b'))
+
+        (New-Case -Name 'mirror_bare_list' -Arg @('mirror') `
+            -Env $mirEnv `
+            -Expect @('(?m)^Name\s+URL\s+Priority\b', '(?m)^pypi\s'))
+
+        (New-Case -Name 'mirror_list_json' -Arg @('mirror', 'list', '--json') `
+            -Env $mirEnv `
+            -Expect @('(?m)^\s*\{', '"default"', '"mirrors"') `
+            -Reject @('(?i)traceback') `
+            -Validate {
+                param($ctx, $out)
+                try { $o = $out | ConvertFrom-Json } catch { return ('not json: ' + $_.Exception.Message) }
+                if ($null -eq $o) { return 'json empty' }
+                if (@($o.mirrors).Count -lt 6) { return ('mirrors count ' + @($o.mirrors).Count + ' < 6') }
+                if (-not $o.default) { return 'no default mirror in json' }
+                return ''
+            })
+
+        (New-Case -Name 'mirror_current' -Arg @('mirror', 'current') `
+            -Env $mirEnv `
+            -Expect @('(?m)^Default:\s+\S+', '(?m)^Auto:\s+(on|off)\s*$', '(?m)^Order:\s*$'))
+
+        (New-Case -Name 'mirror_add' -Arg @('mirror', 'add', 'e2e-probe', 'https://pypi.org/simple', '--priority', '5') `
+            -Env $mirEnv `
+            -Setup $snapRealSha `
+            -Expect @('(?i)writing to') `
+            -Validate {
+                param($ctx, $out)
+                $inj = Join-Path $ctx.Tmp 'mirrors.json'
+                if ($out -notmatch [regex]::Escape($inj)) { return ('write path not ' + $inj) }
+                if ($out -match [regex]::Escape($ctx.Mirrors)) { return 'wrote to the real user config' }
+                $r = Invoke-RipStep -Arg @('mirror', 'list') -ctx $ctx
+                if ($r.rc -ne 0) { return ('mirror list rc=' + $r.rc) }
+                if (($r.out + $r.err) -notmatch '(?m)^e2e-probe\s') { return 'e2e-probe not in mirror list' }
+                try { $o = Get-Content -LiteralPath $inj -Raw | ConvertFrom-Json } catch { return ('temp store unreadable: ' + $_.Exception.Message) }
+                $m = @($o.mirrors | Where-Object { $_.name -eq 'e2e-probe' })
+                if ($m.Count -ne 1) { return ('e2e-probe persisted x' + $m.Count) }
+                if ($m[0].priority -ne 5) { return ('priority ' + $m[0].priority + ', expect 5') }
+                if ($m[0].url -ne 'https://pypi.org/simple') { return ('url ' + $m[0].url) }
+                if (-not $m[0].enabled) { return 'e2e-probe not enabled' }
+                if ($ctx.RealSha) {
+                    $now = (Get-FileHash -LiteralPath $ctx.Mirrors -Algorithm SHA256).Hash
+                    if ($now -ne $ctx.RealSha) { return 'real user mirrors.json changed' }
+                }
+                return ''
+            })
+
+        # RIP_CONFIG_DIR 给目录：落到 <dir>\rip\mirrors.json
+        (New-Case -Name 'mirror_config_dir_env' -Arg @('mirror', 'add', 'e2e-cfg', 'https://example.com/simple') `
+            -Env @{ 'RIP_CONFIG_DIR' = '{TMP}\cfg' } `
+            -Setup $snapRealSha `
+            -Expect @('(?i)writing to') `
+            -Validate {
+                param($ctx, $out)
+                $inj = Join-Path $ctx.Tmp 'cfg\rip\mirrors.json'
+                if ($out -notmatch [regex]::Escape($inj)) { return ('write path not ' + $inj) }
+                if (-not (Test-Path -LiteralPath $inj)) { return 'temp store not created' }
+                if ($ctx.RealSha) {
+                    $now = (Get-FileHash -LiteralPath $ctx.Mirrors -Algorithm SHA256).Hash
+                    if ($now -ne $ctx.RealSha) { return 'real user mirrors.json changed' }
+                }
+                return ''
+            })
+
+        (New-Case -Name 'mirror_add_duplicate' -Exit 'nonzero' `
+            -Arg @('mirror', 'add', 'e2e-dup', 'https://example.com/simple') `
+            -Env $mirEnv `
+            -Setup { param($ctx) Add-TempMirror $ctx 'e2e-dup' 'https://example.com/simple' 7 } `
+            -Expect @('(?i)already exists', 'e2e-dup'))
+
+        (New-Case -Name 'mirror_remove_missing' -Arg @('mirror', 'remove', 'e2e-not-here') -Exit 'nonzero' `
+            -Env $mirEnv `
+            -Expect @('(?i)no such mirror', 'e2e-not-here'))
+
+        (New-Case -Name 'mirror_use' -Arg @('mirror', 'use', 'e2e-use') `
+            -Env $mirEnv `
+            -Setup { param($ctx) Add-TempMirror $ctx 'e2e-use' 'https://example.com/simple' } `
+            -Expect @('(?i)writing to') `
+            -Validate {
+                param($ctx, $out)
+                $r = Invoke-RipStep -Arg @('mirror', 'current') -ctx $ctx
+                if ($r.rc -ne 0) { return ('mirror current rc=' + $r.rc) }
+                if (($r.out + $r.err) -notmatch '(?m)^Default:\s*e2e-use\s*$') { return 'Default is not e2e-use' }
+                return ''
+            })
+
+        (New-Case -Name 'mirror_disable' -Arg @('mirror', 'disable', 'e2e-toggle') `
+            -Env $mirEnv `
+            -Setup { param($ctx) Add-TempMirror $ctx 'e2e-toggle' 'https://example.com/simple' } `
+            -Expect @('(?i)writing to') `
+            -Validate {
+                param($ctx, $out)
+                $r = Invoke-RipStep -Arg @('mirror', 'list') -ctx $ctx
+                if (($r.out + $r.err) -notmatch '(?m)^e2e-toggle\s+\S+\s+\d+\s+no\s') { return 'e2e-toggle not disabled' }
+                return ''
+            })
+
+        (New-Case -Name 'mirror_enable' -Arg @('mirror', 'enable', 'e2e-toggle') `
+            -Env $mirEnv `
+            -Setup {
+                param($ctx)
+                Add-TempMirror $ctx 'e2e-toggle' 'https://example.com/simple'
+                $r = Invoke-RipStep -Arg @('mirror', 'disable', 'e2e-toggle') -ctx $ctx
+                if ($r.rc -ne 0) { throw ('setup mirror disable rc=' + $r.rc) }
+            } `
+            -Expect @('(?i)writing to') `
+            -Validate {
+                param($ctx, $out)
+                $r = Invoke-RipStep -Arg @('mirror', 'list') -ctx $ctx
+                if (($r.out + $r.err) -notmatch '(?m)^e2e-toggle\s+\S+\s+\d+\s+yes\s') { return 'e2e-toggle not enabled' }
+                return ''
+            })
+
+        (New-Case -Name 'mirror_force_unknown' -Arg @('install', '--mirror', 'e2e-nope', 'six') -Exit 'nonzero' `
+            -Env $mirEnv `
+            -Expect @('(?i)no such mirror', 'e2e-nope') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'completion_bash_mirror' -Arg @('completion', '--bash') `
+            -Expect @('(?i)\bmirror\b'))
+
+        (New-Case -Name 'help_jobs_flags' -Arg @('--help') `
+            -Expect @('-j, --jobs <N>', '(?i)--single-thread\b', '(?i)--mirror <NAME>', '(?i)--no-mirror-auto'))
+
+        # --no-parallel-downloads 是 --single-thread 的隐藏别名，help 里不列，只能这样验它能被解析
+        (New-Case -Name 'install_alias_no_parallel' -Arg @('install', '--no-parallel-downloads', '--no-index', 'six') -Exit 'nonzero' `
+            -Setup $dropSixQuiet `
+            -Expect @('(?i)(could not find|no matching distribution)') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
         # ---- 网络用例 ----
         (New-Case -Name 'index_versions' -Tags @('net') -Arg @('index', 'versions', 'pip') `
             -Expect @('(?i)(available versions|latest)') `
@@ -274,6 +454,57 @@ function Get-RipCases {
         (New-Case -Name 'uninstall_missing' -Arg @('uninstall', '-y', 'xyzzy12345') `
             -Setup $dropSixQuiet `
             -Expect @('(?i)skipping.*not installed'))
+
+        # ---- 默认多线程下载 / mirror 测速（联网）----
+        (New-Case -Name 'install_jobs4' -Tags @('net') -Arg @('install', '-j', '4', '--target', '{TGT}', '--no-deps', 'six') `
+            -Env @{ 'RIP_TARGET' = ''; 'VIRTUAL_ENV' = ''; 'RIP_JOBS' = '' } `
+            -Expect @('(?i)successfully installed') `
+            -SkipMatch @('(?i)(could not find|connection|timed out|timeout|ssl|proxy|network)') `
+            -Validate {
+                param($ctx, $out)
+                $h = @(Get-ChildItem -LiteralPath $ctx.Tgt -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^six(\.py)?$' -or $_.Name -match '^six-.*\.dist-info$' })
+                if ($h.Count -eq 0) { return ('no six under ' + $ctx.Tgt) }
+                return ''
+            } `
+            -Teardown {
+                param($ctx)
+                Remove-Item -LiteralPath $ctx.Tgt -Recurse -Force -ErrorAction SilentlyContinue
+            })
+
+        (New-Case -Name 'install_single_thread' -Tags @('net') -Arg @('install', '--single-thread', '--target', '{TGT}', '--no-deps', 'six') `
+            -Env @{ 'RIP_TARGET' = ''; 'VIRTUAL_ENV' = ''; 'RIP_JOBS' = '' } `
+            -Expect @('(?i)successfully installed') `
+            -SkipMatch @('(?i)(could not find|connection|timed out|timeout|ssl|proxy|network)') `
+            -Validate {
+                param($ctx, $out)
+                $h = @(Get-ChildItem -LiteralPath $ctx.Tgt -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^six(\.py)?$' -or $_.Name -match '^six-.*\.dist-info$' })
+                if ($h.Count -eq 0) { return ('no six under ' + $ctx.Tgt) }
+                return ''
+            } `
+            -Teardown {
+                param($ctx)
+                Remove-Item -LiteralPath $ctx.Tgt -Recurse -Force -ErrorAction SilentlyContinue
+            })
+
+        (New-Case -Name 'install_jobs4_verbose' -Tags @('net') -Arg @('install', '-v', '-j', '4', '--target', '{TGT}', '--no-deps', 'six') `
+            -Env @{ 'RIP_TARGET' = ''; 'VIRTUAL_ENV' = ''; 'RIP_JOBS' = '' } `
+            -Expect @('(?i)using 4 parallel downloads') `
+            -SkipMatch @('(?i)(could not find|connection|timed out|timeout|ssl|proxy|network)') `
+            -Teardown {
+                param($ctx)
+                Remove-Item -LiteralPath $ctx.Tgt -Recurse -Force -ErrorAction SilentlyContinue
+            })
+
+        (New-Case -Name 'mirror_test_rounds1' -Tags @('net') -Arg @('mirror', 'test', '--rounds', '1') -Timeout 90000 `
+            -Env $mirEnv `
+            -Expect @('(?i)testing \d+ mirrors', '(?i)Fastest:') `
+            -SkipMatch @('(?m)^Fastest: none\s*$') `
+            -Validate {
+                param($ctx, $out)
+                $ok = @($out -split "`r?`n" | Where-Object { $_ -match '\sok\s*$' })
+                if ($ok.Count -lt 1) { return 'no mirror probed ok' }
+                return ''
+            })
 
         # ---- 兼容面 ----
         (New-Case -Name 'py_module_version' -Exe 'py' -Arg @('-m', 'rip_cli', '--version') `

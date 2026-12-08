@@ -137,6 +137,22 @@ fn host_of(u: &str) -> String {
         .unwrap_or_else(|| u.to_string())
 }
 
+/// 配置路径解析（与 path() 分离，便于不碰进程环境做单测）
+fn resolve_path(mir_file: Option<&str>, cfg_dir: Option<&str>) -> Result<PathBuf> {
+    if let Some(f) = mir_file {
+        if !f.trim().is_empty() {
+            return Ok(PathBuf::from(f));
+        }
+    }
+    if let Some(d) = cfg_dir {
+        if !d.trim().is_empty() {
+            return Ok(PathBuf::from(d).join("rip").join("mirrors.json"));
+        }
+    }
+    let d = dirs::config_dir().ok_or_else(|| RipError::msg("cannot locate config dir"))?;
+    Ok(d.join("rip").join("mirrors.json"))
+}
+
 impl MirrorStore {
     /// 读 <config_dir>/rip/mirrors.json；不存在时用内置默认值，不写盘
     pub fn load() -> MirrorStore {
@@ -151,10 +167,12 @@ impl MirrorStore {
         Self::read(&at(root))
     }
 
-    /// <config_dir>/rip/mirrors.json
+    /// 配置文件路径：RIP_MIRRORS_FILE > RIP_CONFIG_DIR/rip/mirrors.json > <config_dir>/rip/mirrors.json
+    /// （dirs::config_dir() 在 Windows 走 Known Folder API，不认 APPDATA，所以留了环境变量口子）
     pub fn path() -> Result<PathBuf> {
-        let d = dirs::config_dir().ok_or_else(|| RipError::msg("cannot locate config dir"))?;
-        Ok(d.join("rip").join("mirrors.json"))
+        let f = std::env::var("RIP_MIRRORS_FILE").ok();
+        let d = std::env::var("RIP_CONFIG_DIR").ok();
+        resolve_path(f.as_deref(), d.as_deref())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -645,5 +663,30 @@ mod tests {
         }
         assert_eq!(r.len(), 6);
         assert!(st.mirrors.iter().all(|m| m.last_check.is_some()));
+    }
+
+    #[test]
+    fn path_env_override() {
+        // RIP_MIRRORS_FILE 直接给整条路径
+        assert_eq!(
+            resolve_path(Some("/tmp/m.json"), None).unwrap(),
+            PathBuf::from("/tmp/m.json")
+        );
+        // RIP_CONFIG_DIR 给目录
+        assert_eq!(
+            resolve_path(None, Some("/tmp/cfg")).unwrap(),
+            PathBuf::from("/tmp/cfg").join("rip").join("mirrors.json")
+        );
+        // 空串/空白视为未设置
+        assert!(resolve_path(Some("  "), Some("/tmp/cfg2"))
+            .unwrap()
+            .ends_with("mirrors.json"));
+        // 都不给落到系统 config_dir，且文件名正确
+        let p = resolve_path(None, None).unwrap();
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), "mirrors.json");
+        assert_eq!(
+            p.parent().unwrap().file_name().unwrap().to_string_lossy(),
+            "rip"
+        );
     }
 }

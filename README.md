@@ -10,6 +10,8 @@
 
 `rip` reimplements pip in Rust and keeps the interface identical on purpose: same subcommand names, same option names, same `ERROR:` message shape, same environment variables. The PyPI distribution is `rip-pip` (the name `rip` is taken on PyPI), the Python package is `rip_cli`, and `python -m rip_cli` works the same way `python -m pip` does.
 
+Current version: **0.2.0**; release notes live in [CHANGELOG.md](CHANGELOG.md).
+
 ## Features
 
 - **pip-compatible CLI**: `rip <command> [options]`, with commands and flags grouped exactly like pip's `--help` output.
@@ -21,6 +23,8 @@
 - **Environment compatibility**: every `PIP_*` variable has a `RIP_*` counterpart with the same name suffix and the same precedence — command line beats environment, environment beats config file.
 - **No Python needed to run the CLI**; the optional wheel adds the `rip_cli` module plus a `rip` console script for interpreter-bound installs.
 - **Windows launcher**: `build.rs` compiles `launcher/launcher.rs` into a small launcher exe that is appended to generated console scripts and forwards argv to the target interpreter.
+- **Parallel downloads (rip extension)**: global `-j, --jobs <N>` sets the number of concurrent downloads (default **8**, `RIP_JOBS` as fallback, command line wins); `--single-thread` (alias `--no-parallel-downloads`) goes back to one file at a time, same as `-j 1`. `install` / `download` / `wheel` fetch multiple files at once, and a single file of **4 MiB or more** on a `Range`-capable server is split into `min(jobs, ceil(size/1MiB))` parts. Any failure (non-206, size mismatch, no `Range`, hash mismatch) falls back to a single stream and leaves no temporary files behind; `-v` prints `  Using N parallel downloads` or `  Using single-threaded downloads`.
+- **Index mirror management (rip extension)**: `rip mirror` keeps named mirrors — `list`, `add`, `remove`, `enable`, `disable`, `use`, `test`, `current` — with six built-in sources (`pypi`, `tsinghua`, `aliyun`, `ustc`, `tencent`, `huawei`). A mirror that times out only prints `WARNING: <url>: <reason>` and the remaining mirrors keep serving; only an all-mirror failure reports `ERROR: all indexes failed`. The store lives in `<config_dir>/rip/mirrors.json` and can be relocated with `RIP_MIRRORS_FILE` (full path) or `RIP_CONFIG_DIR` (directory).
 
 ## Install
 
@@ -54,22 +58,25 @@ Usage:
   rip <command> [options]
 
 Commands:
-  install      Install packages.
-  download     Download packages.
-  uninstall    Uninstall packages.
-  freeze       Output installed packages in requirements format.
-  inspect      Inspect the python environment.
-  list         List installed packages.
-  show         Show information about installed packages.
-  check        Verify installed packages have compatible dependencies.
-  config       Manage local and global configuration.
-  cache        Inspect and manage rip's wheel cache.
-  index        Inspect information available from package indexes.
-  wheel        Build wheels from your requirements.
-  hash         Compute hashes of package archives.
-  completion   A helper command used for command completion.
-  debug        Show information useful for debugging.
-  help         Show help for commands.
+  install      Install packages
+  lock         Lock packages and their dependencies (PEP 751)
+  download     Download packages
+  uninstall    Uninstall packages
+  freeze       Output installed packages in requirements format
+  inspect      Inspect the Python environment
+  list         List installed packages
+  show         Show information about one or more installed packages
+  check        Verify installed packages have compatible dependencies
+  config       Manage local and global configuration
+  search       Search PyPI for packages
+  cache        Inspect and manage rip's wheel cache
+  index        Inspect information available from package indexes
+  wheel        Build wheels from your requirements
+  hash         Compute hashes of package archives
+  mirror       Manage package index mirrors
+  completion   A helper command used for command completion
+  debug        Show information useful for debugging
+  help         Show help for commands
 
 General Options:
   -h, --help                     Show help.
@@ -83,6 +90,10 @@ General Options:
   --retries <retries>            Max attempts to establish a new HTTP connection, default 5.
   --cache-dir <dir>              Store the cache data in <dir>.
   --no-cache-dir                 Disable the cache.
+  --mirror <name>                Force a named mirror from 'rip mirror list' (rip extension).
+  --no-mirror-auto               Use only the primary index (rip extension).
+  -j, --jobs <N>                 Number of parallel download jobs, default 8 (rip extension).
+  --single-thread                Download one file at a time, same as --jobs 1 (rip extension).
   --no-color                     Suppress colored output.
 ```
 
@@ -132,6 +143,22 @@ RIP_NO_CACHE_DIR=1 rip install -U requests
 RIP_REQUIRE_VIRTUALENV=true rip install requests
 ```
 
+**Parallel downloads and mirrors**:
+
+```bash
+rip install -j 16 -r requirements.txt
+rip install --single-thread requests
+rip download -d wheels/ --jobs 4 requests
+rip mirror list
+rip mirror add corp https://mirror.corp.example.com/simple --priority 5
+rip mirror use tsinghua
+rip mirror test --rounds 3
+rip mirror current
+rip install --mirror aliyun requests
+rip install --no-mirror-auto requests
+RIP_JOBS=4 RIP_MIRROR=ustc rip install requests
+```
+
 ## Compatibility
 
 | pip command | rip | status |
@@ -154,6 +181,9 @@ RIP_REQUIRE_VIRTUALENV=true rip install requests
 | `pip help` | `rip help` | ✅ |
 | `pip search` | `rip search` | ➖ |
 | `pip lock` | `rip lock` | ❌ |
+| （pip 无对应命令） | `rip mirror` | ➕ |
+
+`➕` marks a rip extension with no pip equivalent: the `mirror` command plus the global options `-j, --jobs`, `--single-thread`, `--mirror` and `--no-mirror-auto`.
 
 Per-option status for the full command surface, the global options, the `install` options and the environment-variable mapping lives in **[docs/COMPAT.md](docs/COMPAT.md)**.
 
@@ -170,16 +200,17 @@ Per-option status for the full command surface, the global options, the `install
 - VCS requirements (`git+https://...`) and source builds are not implemented: sdists, `pyproject.toml` build backends and `--no-build-isolation` are rejected with an error instead of being silently skipped.
 - `--user`, `--root` and `--prefix` are parsed, but the install target is the active interpreter's site-packages or the directory given by `-t/--target`.
 - No keyring integration, no truststore backend, no self version check.
+- Parallel downloads only pay off when the link or the server allows it: on a ~1.7 MB/s connection `numpy` (12.6 MB) took the same wall time in parallel and single-thread mode (7.2s vs 7.2s); chunked transfers help under high latency or per-connection throttling. Parallelising several packages does help: `requests` with 5 packages finished in 3.4s.
 - `pip config edit` (external editor) is not implemented; `list`, `get`, `set`, `unset` and `debug` are.
 
 ## Development
 
+Release gates; CI runs the same checks:
+
 ```bash
-cargo build
-cargo build --release
-cargo test
+cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo fmt --all -- --check
+cargo test
 ```
 
 End-to-end suite (Windows PowerShell), report written to `tests/e2e/report.md`:

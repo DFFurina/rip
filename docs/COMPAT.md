@@ -1,6 +1,6 @@
 # pip 与 rip 兼容对照
 
-本表以 **pip 26.3 官方文档的命令面**（`pip.pypa.io/en/stable/cli/`）与 pip 源码中的命令注册表为基准，逐条对照 rip 0.1.0 的实现状态。
+本表以 **pip 26.3 官方文档的命令面**（`pip.pypa.io/en/stable/cli/`）与 pip 源码中的命令注册表为基准，逐条对照 rip 0.2.0 的实现状态。
 
 状态含义：
 
@@ -8,8 +8,9 @@
 - ⚠️ 部分：核心路径可用，个别子命令或选项未覆盖。
 - ❌ 未实现：接受调用但直接报错，或完全未接入 CLI。
 - ➖ 不适用：上游 pip 自身已停用或仍属实验性，rip 不提供等价能力。
+- ➕ rip 扩展：pip 没有对应命令或选项，rip 独有。
 
-**复核说明**：rip 侧状态按 0.1.0 目标面标注，最终以 `src/` 实际实现逐条复核为准（复核人：lead）。
+**复核说明**：rip 侧状态按 0.2.0 目标面标注，0.2.0 已按 `src/` 实际实现逐条复核（复核人：lead）。
 
 ## 1. 命令对照
 
@@ -29,12 +30,13 @@
 | `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`；缓存目录结构为 rip 自有布局 |
 | `pip config` | Manage local and global configuration. | `rip config` | ⚠️ | `list`/`get`/`set`/`unset`/`debug` ✅，`edit`（外部编辑器）❌ |
 | `pip debug` | Show information useful for debugging. | `rip debug` | ⚠️ | `--verbose` 输出平台/解释器/兼容标签；标签计算为简化版 |
-| `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 18 个子命令 |
+| `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 19 个子命令 |
 | `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
 | `pip search` | Search PyPI for packages. | `rip search` | ➖ | PyPI 已停用 XML-RPC search，pip 自身调用即报错；rip 只对仍提供该接口的第三方索引可用 |
 | `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ✅ | 生成 `pylock.toml`：`lock-version`/`created-by`/`[[packages]]`/`[[packages.wheels]]` + hashes；pip 侧仍是 experimental |
+| （pip 无对应命令） | — | `rip mirror` | ➕ | 镜像源管理：`list`/`add`/`remove`/`enable`/`disable`/`use`/`test`/`current`；含测速与故障转移，配置写 `%APPDATA%\rip\mirrors.json` |
 
-pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`help` 不在早期 pip 文档的命令清单里，容易被漏掉。
+pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`help` 不在早期 pip 文档的命令清单里，容易被漏掉；rip 在此基础上多出 `mirror`，共 **19** 个子命令。
 
 ## 2. 全局选项
 
@@ -58,6 +60,38 @@ pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`he
 | `--cert` / `--client-cert` | ✅ | ❌ | 未实现自定义 CA 与客户端证书 |
 | `--no-color` | ✅ | ✅ | 关闭彩色输出 |
 | `--disable-pip-version-check` | ✅ | ➖ | rip 不做自身版本检查，无对应开关 |
+| `-j, --jobs <N>` | ➖ | ➕ | 并发下载数，默认 **8**；`RIP_JOBS` 兜底，命令行优先 |
+| `--single-thread` | ➖ | ➕ | 别名 `--no-parallel-downloads`；单线程顺序下载，等价 `-j 1` |
+| `--mirror <NAME>` | ➖ | ➕ | 强制使用某个命名镜像源（`RIP_MIRROR` 兜底，命令行优先） |
+| `--no-mirror-auto` | ➖ | ➕ | 只用主源，不追加其它镜像源 |
+
+### 并行下载（rip 扩展）
+
+- `install` / `download` / `wheel` 默认并行取多个文件（内部 `download_many`），并发数由 `-j/--jobs` 控制（默认 8），`--single-thread`（别名 `--no-parallel-downloads`）等价 `-j 1`。
+- 单个文件 **≥ 4 MiB** 且服务端支持 `Range` 时切成 `min(jobs, ceil(size/1MiB))` 段并行下载；任一环节失败（非 206、大小不符、不支持 `Range`、hash 不符）自动回退单流，不留残留临时文件。
+- `-v` 打印 `  Using N parallel downloads` 或 `  Using single-threaded downloads`。
+- 实测（本机带宽约 1.7 MB/s）：`numpy`（12.6 MB）并行与单线程耗时基本持平（7.2s vs 7.2s），分块并行只在高延迟或单连接限速场景才有收益；多包并行有效（`requests` 5 个包 3.4s）。
+
+### 镜像源管理与解析（rip 扩展）
+
+`rip mirror` 是第 19 个子命令，pip 没有对应命令：`list [--json]`、`add <name> <url> [--priority N] [--trusted-host]`、`remove <name>`、`enable <name>`、`disable <name>`、`use <name>`（顺带置 `enabled=true`）、`test [name] [--rounds N]`（真实测速，输出 `Fastest: <name> (<ms> ms)`）、`current`。
+
+内置源（名称 / simple 索引 / 默认 `priority`）：
+
+| 名称 | 索引地址 | priority |
+| --- | --- | --- |
+| `pypi` | `https://pypi.org/simple` | 0 |
+| `tsinghua` | `https://pypi.tuna.tsinghua.edu.cn/simple` | 10 |
+| `aliyun` | `https://mirrors.aliyun.com/pypi/simple` | 10 |
+| `ustc` | `https://pypi.mirrors.ustc.edu.cn/simple` | 20 |
+| `tencent` | `https://mirrors.cloud.tencent.com/pypi/simple` | 20 |
+| `huawei` | `https://repo.huaweicloud.com/repository/pypi/simple` | 30 |
+
+- 配置文件：`<dirs::config_dir()>/rip/mirrors.json`（Windows 为 `%APPDATA%\rip\mirrors.json`），JSON 缩进 2；字段为 `default`、`auto`、`mirrors[]`（`name`/`url`/`priority`/`enabled`/`trusted_host`/`last_ms`/`last_ok`/`last_check`）。
+- 源顺序：`--mirror` 指定 > `default` > 其它 `enabled` 源（`priority` 升序，再实测延迟升序，无测速记录排最后，最后按名字）；`--no-mirror-auto`（等价 `auto=false`）只用主源。
+- 故障转移：某个源超时或连接失败只打 `WARNING: <url>: <原因>` 并继续用其它源；全部源都失败才报 `ERROR: all indexes failed` 并列出每个源的原因。
+- 安装结果回写只更新 `last_ok`/`last_check`，不覆盖 `last_ms`（避免安装耗时污染延迟排序）。
+- 真机测速参考（2026-12-08，6/6 全通，按延迟升序）：`pypi` 2ms、`huawei` 9ms、`tsinghua` 173ms、`aliyun` 204ms、`ustc` 746ms、`tencent` 1523ms。数值随网络与时间变化，只作参考。
 
 ## 3. install 选项
 
@@ -129,6 +163,10 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 | `PIP_REQUIRE_VIRTUALENV` | 只在虚拟环境内运行（`PIP_REQUIRE_VENV` 的别名） | `RIP_REQUIRE_VIRTUALENV` | ✅ |
 | `PIP_TARGET` | `--target` 的安装目录 | `RIP_TARGET` | ✅ |
 | `PIP_CONFIG_FILE` | 指定配置文件路径（`os.devnull` 可禁用配置） | `RIP_CONFIG_FILE` | ✅ |
+| （pip 无对应） | 并发下载数（`-j/--jobs` 的环境兜底） | `RIP_JOBS` | ➕ |
+| （pip 无对应） | 强制使用的命名镜像源（`--mirror` 的环境兜底） | `RIP_MIRROR` | ➕ |
+| （pip 无对应） | 镜像源配置文件路径（整条路径，覆盖默认位置） | `RIP_MIRRORS_FILE` | ➕ |
+| （pip 无对应） | 配置目录（拼 `<dir>/rip/mirrors.json`） | `RIP_CONFIG_DIR` | ➕ |
 
 其余同名映射按同一规则提供：`RIP_PROXY`、`RIP_TIMEOUT`、`RIP_RETRIES`、`RIP_CACHE_DIR`、`RIP_ISOLATED`、`RIP_PRE`、`RIP_NO_DEPS`、`RIP_NO_INDEX`、`RIP_FIND_LINKS`、`RIP_ONLY_BINARY`、`RIP_NO_BINARY`、`RIP_TRUSTED_HOST`、`RIP_VERBOSE`、`RIP_QUIET`、`RIP_NO_COLOR`、`RIP_UPGRADE`、`RIP_FORCE_REINSTALL`、`RIP_IGNORE_INSTALLED`、`RIP_REQUIRE_HASHES`、`RIP_DRY_RUN`、`RIP_REPORT`、`RIP_USER`。
 
@@ -138,13 +176,15 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 
 核查到的关键事实：
 
-1. pip 26.3 的命令面共 18 个：`install`、`lock`、`download`、`uninstall`、`freeze`、`inspect`、`list`、`show`、`check`、`config`、`search`、`cache`、`index`、`wheel`、`hash`、`completion`、`debug`、`help`（顺序即 `pip --help` 的显示顺序）。
+1. pip 26.3 的命令面共 18 项：`install`、`lock`、`download`、`uninstall`、`freeze`、`inspect`、`list`、`show`、`check`、`config`、`search`、`cache`、`index`、`wheel`、`hash`、`completion`、`debug`、`help`（顺序即 `pip --help` 的显示顺序）。rip 在其之外增加 `mirror`，共 19 个子命令。
 2. `pip --help` 的全局选项不含 `--version` 的文档条目，`--version` 由解析器的标准选项提供，实际可执行；文档单列的是 `--isolated`、`--require-virtualenv`、`--python`、`--proxy`、`--retries`、`--timeout`、`--cache-dir`、`--no-cache-dir` 等。
 3. `pip config` 只有 `--global`/`--user`/`--site`/`--editor`，**不存在 `--file`**；无开关时优先虚拟环境配置文件，否则写用户级文件。
 4. `pip search` 已失效：PyPI 不再支持 `pip search` 与 XML-RPC search，官方文档直接标注 “PyPI no longer supports pip search”，实际调用报错；该命令只对仍提供 XML-RPC search 的第三方索引有意义。
 5. `pip` 默认索引为 `https://pypi.org/simple`（PEP 503 simple API）；`--extra-index-url` 是**附加**索引，与主索引、`--find-links` 之间**无优先级**，所有位置一起检索后取版本号最优的候选，官方文档同时给出依赖混淆（dependency confusion）风险警告。
 6. `pip lock` 仍是实验性命令（PEP 751），`pip completion` 支持 `--bash`/`--zsh`/`--fish`/`--powershell` 四种 shell。
 7. `pip install -t/--target` 默认不覆盖目标目录中已存在的文件/目录，需要 `--upgrade` 才会替换。
+8. 六个内置镜像源的 PyPI simple 索引地址在 2026-12-08 逐条实测（`GET /simple/six/`）：`https://pypi.org/simple`、`https://pypi.tuna.tsinghua.edu.cn/simple`、`https://mirrors.aliyun.com/pypi/simple`、`https://pypi.mirrors.ustc.edu.cn/simple`、`https://mirrors.cloud.tencent.com/pypi/simple` 均返回 **HTTP 200**；`https://repo.huaweicloud.com/repository/pypi/simple` 的包页返回 **200**，根地址 `GET /simple/` 对脚本客户端返回 **429**（限流），路径未变、未失效。六个地址都没有改路径，rip 内置清单无需改动；rip 只请求 `/simple/<包名>/`，华为云根地址的 429 不影响使用。
+9. `mirrors.ustc.edu.cn/help/pypi.html` 帮助页对非浏览器 UA 返回 403，镜像端点 `pypi.mirrors.ustc.edu.cn/simple` 本身正常；核查以端点实测为准。
 
 来源：
 
@@ -160,3 +200,10 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 - `pip completion` 各 shell 选项源码：<https://github.com/pypa/pip/blob/main/src/pip/_internal/commands/completion.py>
 - `pip lock`（PEP 751 实验性）：<https://pip.pypa.io/en/stable/cli/pip_lock/>、<https://github.com/pypa/pip/pull/13213>
 - pip 配置与环境变量规则：<https://pip.pypa.io/en/stable/topics/configuration/>
+- 清华 TUNA PyPI 镜像帮助（`https://pypi.tuna.tsinghua.edu.cn/simple`）：<https://mirrors.tuna.tsinghua.edu.cn/help/pypi/>
+- 阿里云 PyPI 镜像（`index-url = http://mirrors.aliyun.com/pypi/simple/`）：<https://developer.aliyun.com/mirror/pypi>
+- USTC 镜像帮助：<https://mirrors.ustc.edu.cn/help/pypi.html>
+- 腾讯云软件源（pip 段给出 `https://mirrors.cloud.tencent.com/pypi/simple/`）：<https://cloud.tencent.com/document/product/213/8623>
+- 华为云 PyPI 镜像：<https://www.huaweicloud.com/special/pypi-jingxiang.html>
+
+**复核记录（0.2.0）**：rip 0.2.0 已按 `src/` 复核（复核人：lead）。

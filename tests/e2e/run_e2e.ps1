@@ -24,10 +24,14 @@ $cacheDir   = Join-Path $e2eDir 'pipcache'
 $cfgFile    = Join-Path $tmpRoot 'config\pip.ini'
 $reportMd   = Join-Path $PSScriptRoot 'report.md'
 $reportJson = Join-Path $PSScriptRoot 'report.json'
+$mirrorsUser = Join-Path $env:APPDATA 'rip\mirrors.json'
+$mirrorsBak  = Join-Path $e2eDir 'proof\mirrors.user.bak'
+$mirrorsMeta = Join-Path $e2eDir 'proof\mirrors.user.meta'
 
 $script:JsonOut = [bool]$Json
 $script:sysPy   = ''
 $script:useRip  = ''
+$script:mirGuard = @{ path = $mirrorsUser; existed = $false; before = ''; after = ''; mtimeBefore = ''; mtimeAfter = ''; changed = $false; restored = $false }
 
 function Say([string]$m) { if (-not $script:JsonOut) { Write-Host $m } }
 
@@ -124,6 +128,44 @@ function Trunc([string]$t, [int]$n = 40) {
     return (($l[0..($n - 1)] -join "`n") + "`n... (" + ($l.Count - $n) + ' more lines)')
 }
 
+# 用户真实 mirrors.json 的守卫：rip 在 Windows 用 Known Folder 定位配置目录，改 APPDATA
+# 不生效（实测：APPDATA 指到临时目录，`rip mirror add` 照样写真实路径），所以跑前备份、
+# 跑完原样还回去，并对比 sha256 + 修改时间
+function Get-Sha256([string]$p) {
+    if (Test-Path -LiteralPath $p) { return (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash }
+    return ''
+}
+
+function Save-UserMirrors {
+    if (-not (Test-Path -LiteralPath $mirrorsUser)) {
+        # 本次没有真身可备份，顺手清掉上一次的旧备份，免得被误还原
+        Remove-Item -LiteralPath $mirrorsBak -Force -ErrorAction SilentlyContinue
+        return
+    }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $mirrorsBak) | Out-Null
+    Copy-Item -LiteralPath $mirrorsUser -Destination $mirrorsBak -Force
+    $t = (Get-Item -LiteralPath $mirrorsUser).LastWriteTime
+    Set-Content -LiteralPath $mirrorsMeta -Value ($t.ToString('o') + "`n" + (Get-Sha256 $mirrorsUser)) -Encoding ASCII
+    $script:mirGuard.existed = $true
+    $script:mirGuard.before = (Get-Sha256 $mirrorsBak)
+    $script:mirGuard.mtimeBefore = $t.ToString('o')
+}
+
+function Restore-UserMirrors {
+    $g = $script:mirGuard
+    if (-not (Test-Path -LiteralPath $mirrorsBak)) { return $g }
+    $g.after = (Get-Sha256 $mirrorsUser)
+    if ($g.after -ne $g.before) {
+        $g.changed = $true
+        Copy-Item -LiteralPath $mirrorsBak -Destination $mirrorsUser -Force
+        if ($g.mtimeBefore) { (Get-Item -LiteralPath $mirrorsUser).LastWriteTime = [datetime]::Parse($g.mtimeBefore) }
+        $g.after = (Get-Sha256 $mirrorsUser)
+        $g.restored = $true
+    }
+    if (Test-Path -LiteralPath $mirrorsUser) { $g.mtimeAfter = (Get-Item -LiteralPath $mirrorsUser).LastWriteTime.ToString('o') }
+    return $g
+}
+
 # 判定退出码是否符合 expect_exit
 function Test-Exit([string[]]$exp, [int]$rc) {
     foreach ($e in $exp) {
@@ -148,6 +190,7 @@ function Invoke-OneCase {
     $ctx = @{
         Root = $root; Rip = $exePath; Venv = $venvDir; Py = $venvPy
         Tmp = $tmp; Dl = $dl; Tgt = $tgt; Cfg = $cfgFile; Cache = $cacheDir
+        Mirrors = $mirrorsUser
     }
 
     $r = @{
@@ -257,7 +300,9 @@ catch {
 if ($cases.Count -eq 0) { Write-Host 'CASES LOAD FAILED: empty case list'; exit 5 }
 
 $netCount = @($cases | Where-Object { $_.tags -contains 'net' }).Count
-Say ('cases: ' + $cases.Count + ' (net ' + $netCount + ', local ' + ($cases.Count - $netCount) + ')')
+# 用 RIP_MIRRORS_FILE 把 store 隔离到用例临时文件的用例数
+$injectCount = @($cases | Where-Object { $_.env -and $_.env.ContainsKey('RIP_MIRRORS_FILE') }).Count
+Say ('cases: ' + $cases.Count + ' (net ' + $netCount + ', local ' + ($cases.Count - $netCount) + ', mirrorsFile=' + $injectCount + ')')
 
 # 2. 编译 / 定位 rip.exe
 if ($Rip) {
@@ -270,8 +315,12 @@ else {
         New-Item -ItemType Directory -Force -Path $e2eDir | Out-Null
         $blog = Join-Path $e2eDir 'build.log'
         Push-Location $root
+        # cargo 往 stderr 写进度，PS 5.1 在 EAP=Stop 下会把它当终止错误，这里临时放开
+        $eap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         & cargo build --release *>&1 | Out-File -FilePath $blog -Encoding UTF8
         $brc = $LASTEXITCODE
+        $ErrorActionPreference = $eap
         Pop-Location
         if ($brc -ne 0) {
             Write-Host ('BUILD FAILED: cargo exit ' + $brc + ' log=' + $blog)
@@ -314,6 +363,7 @@ $savedPath = $env:PATH
 $env:PATH = (Join-Path $venvDir 'Scripts') + ';' + $env:PATH
 
 # 5. 跑用例
+Save-UserMirrors
 $results = New-Object System.Collections.ArrayList
 $sel = 0
 $pass = 0; $fail = 0; $skip = 0
@@ -339,6 +389,7 @@ finally {
         else { Set-Item -Path ('env:' + $k) -Value $saved[$k] }
     }
     $env:PATH = $savedPath
+    try { Restore-UserMirrors | Out-Null } catch { Write-Host ('mirrors.json restore failed: ' + $_.Exception.Message) }
 }
 
 # 6. 报告
@@ -354,6 +405,21 @@ $rep = New-Object System.Collections.ArrayList
 [void]$rep.Add('- venv: ' + $venvDir)
 [void]$rep.Add('- cargo: ' + $cargoV)
 [void]$rep.Add('- venv python: ' + $pyV)
+if ($script:mirGuard.existed) {
+    [void]$rep.Add('- user mirrors.json: ' + $mirrorsUser)
+    [void]$rep.Add('-   mirrorsFileInjected: ' + $injectCount + ' / ' + $cases.Count + ' cases')
+    if ($injectCount -gt 0) {
+        [void]$rep.Add('-   note: mirror 用例已用 RIP_MIRRORS_FILE 隔离到各自的 {TMP}\mirrors.json，运行期间不碰这个文件；')
+        [void]$rep.Add('-         它的变化只可能来自 install 的 mark_main 回写（既有行为），守卫在 finally 里还原')
+    }
+    [void]$rep.Add('-   sha256 before: ' + $script:mirGuard.before + ' mtime ' + $script:mirGuard.mtimeBefore)
+    [void]$rep.Add('-   sha256 after:  ' + $script:mirGuard.after + ' mtime ' + $script:mirGuard.mtimeAfter)
+    [void]$rep.Add('-   changed during run: ' + $script:mirGuard.changed + ', restored: ' + $script:mirGuard.restored)
+    if ($script:mirGuard.after -ne $script:mirGuard.before) { [void]$rep.Add('-   WARNING: user mirrors.json still differs from the backup') }
+}
+else {
+    [void]$rep.Add('- user mirrors.json: (none at start)')
+}
 [void]$rep.Add('')
 [void]$rep.Add('| case | result | ms | note |')
 [void]$rep.Add('| --- | --- | --- | --- |')
@@ -387,6 +453,17 @@ if ($script:JsonOut) {
         venv    = $venvDir
         filter  = $Filter
         skipNet = [bool]$SkipNet
+        userMirrors = [ordered]@{
+            path                = $mirrorsUser
+            existed             = $script:mirGuard.existed
+            mirrorsFileInjected = $injectCount
+            before              = $script:mirGuard.before
+            after               = $script:mirGuard.after
+            mtimeBefore         = $script:mirGuard.mtimeBefore
+            mtimeAfter          = $script:mirGuard.mtimeAfter
+            changed             = $script:mirGuard.changed
+            restored            = $script:mirGuard.restored
+        }
         summary = [ordered]@{ passed = $pass; failed = $fail; skipped = $skip; selected = $sel; total = $cases.Count }
         cases   = @($results)
     }
@@ -398,6 +475,9 @@ if ($script:JsonOut) {
 Say ''
 Say ('report: ' + $reportMd)
 Say ('SUMMARY: ' + $pass + ' passed, ' + $fail + ' failed, ' + $skip + ' skipped')
+if ($script:mirGuard.existed) {
+    Say ('user mirrors.json changed=' + $script:mirGuard.changed + ' restored=' + $script:mirGuard.restored + ' mirrorsFileInjected=' + $injectCount + ' sha256=' + $script:mirGuard.after)
+}
 
 if (-not $KeepVenv) { Remove-Item -LiteralPath $venvDir -Recurse -Force -ErrorAction SilentlyContinue }
 if ($fail -gt 0) { exit 1 }

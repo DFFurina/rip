@@ -2,6 +2,19 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- 默认多线程下载（rip 扩展）：全局 `-j, --jobs <N>` 指定并发下载数，默认 **8**；环境变量 `RIP_JOBS` 兜底，命令行优先。`--single-thread`（别名 `--no-parallel-downloads`）回到单线程顺序下载，等价 `-j 1`。`install` / `download` / `wheel` 默认并行取多个文件；单个文件 ≥ 4 MiB 且服务端支持 `Range` 时按 `min(jobs, ceil(size/1MiB))` 分块并行，任一环节失败（非 206、大小不符、不支持 `Range`、hash 不符）自动回退单流，不留残留临时文件。`-v` 时打印 `  Using N parallel downloads` 或 `  Using single-threaded downloads`。
+- 多镜像源管理（rip 扩展）：新增第 19 个子命令 `rip mirror`（pip 无对应命令）——`list`/`add`/`remove`/`enable`/`disable`/`use`/`test`/`current`。内置 `pypi`/`tsinghua`/`aliyun`/`ustc`/`tencent`/`huawei` 六个源，配置写在 `<dirs::config_dir()>/rip/mirrors.json`（Windows 为 `%APPDATA%\rip\mirrors.json`），JSON 缩进 2；可用环境变量 `RIP_MIRRORS_FILE`（整条路径）或 `RIP_CONFIG_DIR`（目录）覆盖该位置。
+- 全局 `--mirror <NAME>`（读 `RIP_MIRROR`，命令行优先）强制指定镜像源；`--no-mirror-auto` 只用主源。源排序：`--mirror` 指定 > `default` > 其它 `enabled` 源（`priority` 升序，再实测延迟升序，无记录排最后，再按名字）。`rip mirror test` 真实测速并输出 `Fastest: <name> (<ms> ms)`。
+- 镜像源故障转移：单个源超时或连接失败只打 `WARNING: <url>: <原因>`，其余源继续服务；全部失败才报 `ERROR: all indexes failed` 并列出每个源的原因。`rip mirror use <name>` 顺带把该源设为 `enabled=true`；安装结果回写只更新 `last_ok`/`last_check`，不覆盖 `last_ms`（避免安装耗时污染延迟排序）。
+
+### Changed
+
+- 索引全部失败时不再被吞成 `No matching distribution`，而是透传真实网络错误。
+
 ## [0.1.3] - 2026-12-08
 
 ### Changed
@@ -56,3 +69,4 @@
 [0.1.1]: https://github.com/DFFurina/rip/releases/tag/v0.1.1
 [0.1.2]: https://github.com/DFFurina/rip/releases/tag/v0.1.2
 [0.1.3]: https://github.com/DFFurina/rip/releases/tag/v0.1.3
+[0.2.0]: https://github.com/DFFurina/rip/releases/tag/v0.2.0
