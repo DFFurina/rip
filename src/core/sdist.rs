@@ -59,14 +59,15 @@ pub fn build_wheel_ex(
     let out_abs = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
 
     let bs = read_build_system(&root);
-    let mut py = if opts.no_isolation {
+    // 隔离构建环境；no_isolation 时直接用当前解释器。TempDir 必须活到构建结束，否则目录被泄漏
+    let mut benv: Option<tempfile::TempDir> = None;
+    let py = if opts.no_isolation {
         info.executable.clone()
     } else {
-        make_build_env(&root, &bs, info, opts)?
+        let (p, d) = make_build_env(&root, &bs, info, opts)?;
+        benv = Some(d);
+        p
     };
-    if opts.no_isolation {
-        py = info.executable.clone();
-    }
 
     let driver = tmp.path().join("_rip_build.py");
     std::fs::write(&driver, DRIVER)?;
@@ -84,8 +85,13 @@ pub fn build_wheel_ex(
         envs.push(("RIP_BUILD_REQUIRES".into(), bs.requires.join(" ")));
     }
 
-    // 1) 取构建期依赖
-    let mut deps: Vec<String> = bs.requires.clone();
+    // 1) 先装 pyproject 声明的构建依赖，后端才 import 得进来
+    if !opts.no_isolation && !bs.requires.is_empty() {
+        install_into(&py, &bs.requires, opts)?;
+    }
+
+    // 2) 再问后端还需要什么
+    let mut deps: Vec<String> = Vec::new();
     if let Ok(extra) = run_driver(
         &py,
         &driver,
@@ -97,7 +103,7 @@ pub fn build_wheel_ex(
             let line = extra[idx + 9..].lines().next().unwrap_or("");
             if let Ok(v) = serde_json::from_str::<Vec<String>>(line.trim()) {
                 for d in v {
-                    if !deps.contains(&d) {
+                    if !bs.requires.contains(&d) && !deps.contains(&d) {
                         deps.push(d);
                     }
                 }
@@ -106,26 +112,10 @@ pub fn build_wheel_ex(
     }
     deps.extend(opts.extra_requires.iter().cloned());
     if !opts.no_isolation && !deps.is_empty() {
-        let mut args = vec!["-m", "pip", "install", "--quiet", "--disable-pip-version-check"];
-        for d in &deps {
-            args.push(d.as_str());
-        }
-        let out = Command::new(&py)
-            .args(&args)
-            .env("PYTHONIOENCODING", "utf-8")
-            .output()
-            .map_err(|e| RipError::Msg(format!("ERROR: cannot run build env pip: {e}")))?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(RipError::Msg(format!(
-                "ERROR: failed to install build dependencies ({}): {}",
-                deps.join(" "),
-                tail(&err, 8)
-            )));
-        }
+        install_into(&py, &deps, opts)?;
     }
 
-    // 2) 构建
+    // 3) 构建
     let out = run_driver(&py, &driver, &root, "build_wheel", &envs)?;
     let idx = out.find("RIPWHEEL:").ok_or_else(|| {
         RipError::Msg(format!(
@@ -142,10 +132,42 @@ pub fn build_wheel_ex(
             out_abs.display()
         )));
     }
+    drop(benv);
+    drop(tmp);
     if !opts.quiet {
         eprintln!("  Built wheel: {name}");
     }
     Ok(whl)
+}
+
+/// 往构建环境的解释器里装依赖（用该环境自带的 pip）
+fn install_into(py: &str, deps: &[String], opts: &BuildOpts) -> Result<()> {
+    if deps.is_empty() {
+        return Ok(());
+    }
+    if !opts.quiet {
+        eprintln!("  Installing build dependencies: {}", deps.join(", "));
+    }
+    let mut args = vec!["-m", "pip", "install", "--quiet", "--disable-pip-version-check"];
+    for d in deps {
+        args.push(d.as_str());
+    }
+    let out = Command::new(py)
+        .args(&args)
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .output()
+        .map_err(|e| RipError::Msg(format!("ERROR: cannot run build env pip: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let so = String::from_utf8_lossy(&out.stdout);
+        return Err(RipError::Msg(format!(
+            "ERROR: failed to install build dependencies ({}):\n{}",
+            deps.join(" "),
+            tail(&format!("{so}\n{err}"), 10)
+        )));
+    }
+    Ok(())
 }
 
 fn run_driver(
@@ -174,21 +196,25 @@ fn run_driver(
     Ok(format!("{so}\n{se}"))
 }
 
-/// 隔离构建环境：venv + 构建依赖
+/// 建隔离构建环境：venv（自带 pip，用于装构建依赖）；TempDir 由调用方持有到构建结束
 fn make_build_env(
     _root: &Path,
     _bs: &BuildSystem,
     info: &InterpInfo,
     opts: &BuildOpts,
-) -> Result<String> {
+) -> Result<(String, tempfile::TempDir)> {
     let dir = tempfile::Builder::new()
         .prefix("rip-benv-")
         .tempdir()
         .map_err(RipError::Io)?;
-    let path = dir.keep();
+    let path = dir.path().to_path_buf();
+    if !opts.quiet {
+        eprintln!("  Creating isolated build environment");
+    }
     let out = Command::new(&info.executable)
-        .args(["-m", "venv", "--without-pip"])
+        .args(["-m", "venv"])
         .arg(&path)
+        .env("PYTHONIOENCODING", "utf-8")
         .output()
         .map_err(|e| RipError::Msg(format!("ERROR: cannot create build env: {e}")))?;
     if !out.status.success() {
@@ -197,10 +223,26 @@ fn make_build_env(
             tail(&String::from_utf8_lossy(&out.stderr), 8)
         )));
     }
-    if !opts.quiet {
-        eprintln!("  Creating isolated build environment");
+    let py = venv_python(&path);
+    // venv 里没有 pip 时补装一个，否则后面装不了构建依赖
+    let has_pip = Command::new(&py)
+        .args(["-m", "pip", "--version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_pip {
+        let ens = Command::new(&py)
+            .args(["-m", "ensurepip", "--default-pip"])
+            .output()
+            .map_err(|e| RipError::Msg(format!("ERROR: cannot bootstrap pip in build env: {e}")))?;
+        if !ens.status.success() {
+            return Err(RipError::Msg(format!(
+                "ERROR: build env has no pip: {}",
+                tail(&String::from_utf8_lossy(&ens.stderr), 6)
+            )));
+        }
     }
-    Ok(venv_python(&path))
+    Ok((py, dir))
 }
 
 fn venv_python(root: &Path) -> String {
@@ -277,19 +319,64 @@ fn section(text: &str, name: &str) -> Option<String> {
     }
 }
 
+/// 解析 `key = [...]` 的字符串数组，切分时尊重引号内的逗号
 fn arr_after(text: &str, key: &str) -> Option<Vec<String>> {
-    let idx = text.find(&format!("{key}"))?;
+    let idx = text.find(key)?;
     let rest = &text[idx..];
-    let st = rest.find('[')?;
-    let en = rest[st..].find(']')? + st;
-    let inner = &rest[st + 1..en];
-    Some(
-        inner
-            .split(',')
-            .map(|s| s.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
-            .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            .collect(),
-    )
+    let eq = rest.find('=')?;
+    let st = rest[eq..].find('[')? + eq;
+    let mut q: Option<char> = None;
+    let mut en = None;
+    for (i, c) in rest[st..].char_indices() {
+        match q {
+            Some(qc) => {
+                if c == qc {
+                    q = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    q = Some(c);
+                } else if c == ']' {
+                    en = Some(st + i);
+                    break;
+                }
+            }
+        }
+    }
+    let en = en?;
+    Some(split_list(&rest[st + 1..en]))
+}
+
+/// 按逗号切分，引号内的逗号不切
+fn split_list(inner: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut q: Option<char> = None;
+    for c in inner.chars() {
+        match q {
+            Some(qc) => {
+                if c == qc {
+                    q = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    q = Some(c);
+                } else if c == ',' {
+                    out.push(cur.trim().to_string());
+                    cur.clear();
+                } else {
+                    cur.push(c);
+                }
+            }
+        }
+    }
+    out.push(cur.trim().to_string());
+    out.retain(|s| !s.is_empty() && !s.starts_with('#'));
+    out
 }
 
 fn str_after(text: &str, key: &str) -> Option<String> {
@@ -377,12 +464,13 @@ if bp:
         if p:
             sys.path.insert(0, p)
 mod, _, obj = backend.partition(':')
-if not obj:
-    obj = 'build_wheel'
 m = importlib.import_module(mod)
-fn = m
-for part in obj.split('.'):
-    fn = getattr(fn, part)
+# PEP 517：冒号后的对象就是 backend 对象，钩子在它身上找属性
+target = m
+if obj:
+    for part in obj.split('.'):
+        target = getattr(target, part)
+fn = getattr(target, hook)
 if hook == 'get_requires_for_build_wheel':
     try:
         reqs = fn()
@@ -418,6 +506,21 @@ mod tests {
         let bs = read_build_system(d.path());
         assert_eq!(bs.backend, "hatchling.build");
         assert_eq!(bs.requires, vec!["hatchling>=1.0".to_string()]);
+    }
+
+    #[test]
+    fn bs_requires_with_comma() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("pyproject.toml"),
+            "[build-system]\nrequires = [\"setuptools>=68,<84.3\", 'wheel']\nbuild-backend = \"setuptools.build_meta\"\n",
+        )
+        .unwrap();
+        let bs = read_build_system(d.path());
+        assert_eq!(
+            bs.requires,
+            vec!["setuptools>=68,<84.3".to_string(), "wheel".to_string()]
+        );
     }
 
     #[test]

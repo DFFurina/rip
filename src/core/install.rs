@@ -674,9 +674,40 @@ impl<'a> Installer<'a> {
                 put(&p, js.as_bytes())?;
                 inst.push((p, false));
             }
-            // RECORD：site-packages 内记相对路径，scripts/data 记绝对路径
+            // 先编译，编译出的 .pyc 也要记进 RECORD（与 pip 一致）
+            if self.opts.compile {
+                self.compile(&lib);
+                let mut pycs: Vec<PathBuf> = Vec::new();
+                for (f, _) in &inst {
+                    if f.extension().map(|e| e == "py").unwrap_or(false) {
+                        if let (Some(dir), Some(stem)) = (f.parent(), f.file_stem()) {
+                            let st = stem.to_string_lossy().to_string();
+                            let pcd = dir.join("__pycache__");
+                            if let Ok(rd) = fs::read_dir(&pcd) {
+                                for e in rd.flatten() {
+                                    let n = e.file_name().to_string_lossy().to_string();
+                                    if n.starts_with(&format!("{st}.")) && n.ends_with(".pyc") {
+                                        pycs.push(e.path());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for p in pycs {
+                    if !inst.iter().any(|(x, _)| *x == p) {
+                        inst.push((p, false));
+                    }
+                }
+            }
+            // RECORD：site-packages 内记相对路径，scripts/data 记绝对路径；
+            // 自身只列一次且 hash/size 留空（pip 就是这么写的）
+            let self_rec = didir.join("RECORD");
             let mut rows: Vec<String> = Vec::with_capacity(inst.len() + 1);
             for (f, abs) in &inst {
+                if *f == self_rec {
+                    continue;
+                }
                 let data = fs::read(f).unwrap_or_default();
                 let s = match f.strip_prefix(&lib) {
                     Ok(r) if !*abs => slash(r),
@@ -688,9 +719,6 @@ impl<'a> Installer<'a> {
             let rec = didir.join("RECORD");
             put(&rec, format!("{}\n", rows.join("\n")).as_bytes())?;
             inst.push((rec, false));
-            if self.opts.compile {
-                self.compile(&lib);
-            }
             self.warn_scripts(&names);
         }
         let files: Vec<PathBuf> = inst.into_iter().map(|(p, _)| p).collect();
@@ -1122,7 +1150,12 @@ mod tests {
         let didir = sc.purelib.join("demo-1.0.dist-info");
         let rec = fs::read_to_string(didir.join("RECORD")).unwrap();
         assert!(rec.contains("demo/__init__.py,sha256="));
-        assert!(rec.contains("demo-1.0.dist-info/RECORD,,\n"));
+        // RECORD 自身出现一次且 hash 留空（与 pip 一致）
+        assert_eq!(
+            rec.matches("demo-1.0.dist-info/RECORD,,").count(),
+            1,
+            "RECORD 应只列自身一次"
+        );
         // scripts 记绝对路径
         let sd = format!("{}/", slash(sc.scripts.as_path()));
         let abs_script = rec.lines().any(|l| {

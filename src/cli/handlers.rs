@@ -366,7 +366,13 @@ fn classify(p: &str) -> Option<Local> {
     {
         Some(Local::Sdist(path.to_path_buf()))
     } else if path.is_dir() {
-        Some(Local::Dir(path.to_path_buf()))
+        // pip 只在字符串带路径分隔符或以 . 开头时才把裸目录名当项目目录，
+        // 否则 "rip install packaging" 会被 cwd 里的同名目录抢走
+        if p.starts_with('.') || p.contains('/') || p.contains('\\') {
+            Some(Local::Dir(path.to_path_buf()))
+        } else {
+            None
+        }
     } else {
         None
     }
