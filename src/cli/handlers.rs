@@ -1409,7 +1409,7 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
         } else {
             None
         };
-        ins.install_wheel(&w, p.requested, durl.as_deref())?;
+        ins.install_wheel(&w, p.requested, durl.as_deref(), p.editable)?;
         // VCS 源的 direct_url 在这里补写：install_wheel 只认 file:// 形态，表达不了 vcs_info
         if let Some(v) = &p.vcs {
             if let Some(d) = metadata::find_installed(&p.name, &ipaths)? {

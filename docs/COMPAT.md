@@ -98,7 +98,7 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | 选项 | pip | rip | 说明 |
 | --- | --- | --- | --- |
 | `-r, --requirement <file>` | ✅ | ✅ | 支持多次传入；`pylock.toml`（实验性）不支持 |
-| `-e, --editable <path/url>` | ✅ | ⚠️ | 本地项目路径支持；VCS URL 报错 |
+| `-e, --editable <path/url>` | ✅ | ✅ | 本地目录走 PEP 660 `build_editable`，后端没有该钩子时回退普通 wheel 并打 `WARNING: editable installs are built as regular wheels`；VCS URL 支持 `git+http`/`git+https`/`git+ssh`/`git+git`/`git+file`，`@rev`、`#egg=`、`#subdirectory=` 均可 |
 | `-t, --target <dir>` | ✅ | ✅ | 默认不覆盖已有文件，配 `--upgrade` 覆盖 |
 | `--user` | ✅ | ✅ | 安装到用户级 site-packages（Windows `%APPDATA%\Python\Python3xx\site-packages`）；此时 list/show/uninstall 也会搜索 user site；venv 内报与 pip 完全相同的错误 |
 | `-U, --upgrade` | ✅ | ✅ | `--upgrade-strategy` 默认 `only-if-needed` |
@@ -122,13 +122,28 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `--break-system-packages` | ✅ | ❌ | 未实现 EXTERNALLY-MANAGED 放行 |
 | `-C, --config-settings` | ✅ | ❌ | 无构建后端，选项报错 |
 
+### 3.1 可编辑安装、VCS 依赖与 freeze 行形态（0.3.0）
+
+`install`（含 `-e`、`-r` 文件与 `rip wheel`）接受本地目录、wheel/sdist、`git+…` 依赖。三种输入写出的 `direct_url.json` 与两个工具的 `freeze` 行如下（同机实测，Windows，pip 24.2）：
+
+| 安装来源 | `direct_url.json` | `rip freeze` | 真 `pip freeze` |
+| --- | --- | --- | --- |
+| `-e <本地目录>` | `{"url":"file:///D:/repo","dir_info":{"editable":true}}` | `# Editable Git install with no remote (name==ver)` + `-e d:\repo`（非 VCS 目录则是 `# Editable install with no version control` 行） | 同左 |
+| 普通本地目录（非可编辑） | `{"url":"file:///D:/plain","dir_info":{}}` | `edprobe @ file:///D:/plain` | 同左 |
+| 非可编辑 VCS `git+…@rev` | `{"url":"<repo>","vcs_info":{"vcs":"git","commit_id":"<sha>",…}}` | `edprobe @ git+file:///D:/repo@<sha>` | 同左 |
+| 可编辑 VCS `-e git+…` | `{"url":"file:///<cache>/src/edprobe","dir_info":{"editable":true}}` | `-e git+file:///D:/repo@<sha>#egg=edprobe` | 同左 |
+
+- PEP 610 要求 `archive_info`/`dir_info`/`vcs_info` **三选一**：同时写两个，真 pip 会打 `WARNING: Error parsing direct_url.json for <name>: more than one of archive_info, dir_info, vcs_info`，并把该包当成普通 pinned 安装。非可编辑 VCS 因此先不写 `direct_url.json`，装完再由 CLI 覆写成单独的 `vcs_info`。
+- `install_wheel` 的可编辑标志由调用方（`Plan.editable`）给出，不再按 URL 里有没有 `.whl` 猜：本地目录写 `dir_info{}`（可编辑时是 `dir_info{"editable":true}`），归档 URL 写 `archive_info{}`，因此普通本地目录不会被 `rip list --editable` / `rip freeze` 当成可编辑。
+- `freeze` 读 `direct_url.json` 决定行形态：有 `vcs_info` → `<name> @ <vcs>+<url>@<commit_id>`，可编辑则 `-e <vcs>+<url>@<commit_id>#egg=<name>`（`commit_id` 缺失时不留 `@`，`requested_revision` 不参与）；只有 `dir_info{}` → `<name> @ <url>`；`dir_info.editable` 或同级 `__editable__` 记录 → 先按 pip 补一行来源注释（`.git` 存在 → `# Editable Git install with no remote (<name>==<ver>)`，否则 `# Editable install with no version control (<name>==<ver>)`），再输出 `-e <本地路径>`（`file:///D:/x/y` 转成 `d:\x\y`：盘符按 pip 的 `normcase` 转小写、百分号转义解码）；可编辑目录若是带远端的 git 工作树（pip 的可编辑 VCS 克隆就是这种），按 pip 的算法用该目录的 `remote.origin.url` 与 `HEAD` 拼成 `-e git+<远端>@<提交>#egg=<名字>`；其余仍是 `<name>==<version>`。
+
 ## 4. 其他子命令主要选项
 
 | 子命令 | 选项 | pip | rip | 说明 |
 | --- | --- | --- | --- | --- |
 | `list` | `-o, --outdated`、`-u, --uptodate`、`-e, --editable`、`-l, --local`、`--user`、`--path`、`--format`、`--not-required`、`--exclude-editable`、`--exclude` | ✅ | ✅ | 与 pip 同名同义；`--format freeze` 不与 `--outdated` 并用 |
 | `show` | `-f, --files`、`--verbose` | ✅ | ✅ | |
-| `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable` | ✅ | ✅ | `--exclude-editable` 输出 `-e` 行 |
+| `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable` | ✅ | ✅ | `--exclude-editable` 不输出 `-e` 行；editable 与 VCS 的行形态见 3.1 |
 | `check` | 无选项 | ✅ | ✅ | |
 | `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary` | ✅ | ⚠️ | `--no-binary` 无源码构建支持 |
 | `wheel` | `-w, --wheel-dir`、`--no-deps`、`--build-option` | ✅ | ⚠️ | `--build-option` 未实现 |

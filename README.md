@@ -19,6 +19,7 @@ Current version: **0.2.0**; release notes live in [CHANGELOG.md](CHANGELOG.md).
 - **PEP 503 index client**: works against the simple repository API with `--index-url`, `--extra-index-url`, `--find-links` and `--no-index`.
 - **Wheel installer**: zip/deflate extraction, `*.dist-info/RECORD` bookkeeping, uninstall driven by RECORD.
 - **Requirements files**: `-r`, `-c`, comments and blank lines, editable `-e` entries, per-requirement hashes with `--require-hashes`.
+- **Editable installs and VCS requirements**: `-e <dir>` builds through PEP 660 `build_editable` (a backend without it falls back to a regular wheel and a WARNING), `git+http/https/ssh/git/file` requirements accept `@rev`, `#egg=` and `#subdirectory=` in `install`, `-e`, `-r` files and `wheel`, and both write a PEP 610 `direct_url.json` (`archive_info` / `dir_info` / `vcs_info`) that `rip freeze` and `rip list --editable` read back.
 - **Introspection**: `list`, `show`, `freeze`, `check`, `index versions`, `cache`, `config`, `debug`, `hash`.
 - **Environment compatibility**: every `PIP_*` variable has a `RIP_*` counterpart with the same name suffix and the same precedence — command line beats environment, environment beats config file.
 - **No Python needed to run the CLI**; the optional wheel adds the `rip_cli` module plus a `rip` console script for interpreter-bound installs.
@@ -197,7 +198,8 @@ Per-option status for the full command surface, the global options, the `install
 
 - `search` talks to the XML-RPC search API, which PyPI disabled; it only works against indexes that still serve it.
 - `lock` (PEP 751) is not implemented.
-- VCS requirements (`git+https://...`) and source builds are not implemented: sdists, `pyproject.toml` build backends and `--no-build-isolation` are rejected with an error instead of being silently skipped.
+- Editable VCS installs keep their clone in `<cache>/src/<name>` (Windows: `%LOCALAPPDATA%\rip\src\<name>`) instead of pip's `<venv>/src/<name>`; `freeze` reads the git remote of that clone to print the `-e git+...` line.
+- `download` is a no-op for local directories and `git+` inputs.
 - `--user`, `--root` and `--prefix` are parsed, but the install target is the active interpreter's site-packages or the directory given by `-t/--target`.
 - No keyring integration, no truststore backend, no self version check.
 - Parallel downloads only pay off when the link or the server allows it: on a ~1.7 MB/s connection `numpy` (12.6 MB) took the same wall time in parallel and single-thread mode (7.2s vs 7.2s); chunked transfers help under high latency or per-connection throttling. Parallelising several packages does help: `requests` with 5 packages finished in 3.4s.

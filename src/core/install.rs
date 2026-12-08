@@ -537,12 +537,13 @@ impl<'a> Installer<'a> {
         );
     }
 
-    /// 安装一个 .whl 文件
+    /// 安装一个 .whl 文件；editable 由调用方给定（可编辑目录安装为 true），决定 direct_url 形态
     pub fn install_wheel(
         &self,
         wheel: &Path,
         requested: bool,
         direct_url: Option<&str>,
+        editable: bool,
     ) -> Result<InstallOutcome> {
         let fname = wheel
             .file_name()
@@ -699,12 +700,15 @@ impl<'a> Installer<'a> {
                 inst.push((p, false));
             }
             if let Some(u) = direct_url {
-                let js =
-                    if u.starts_with("file://") && !u.contains(".whl") && !u.contains(".tar.gz") {
-                        format!("{{\"url\":\"{u}\",\"dir_info\":{{\"editable\":true}}}}")
-                    } else {
-                        format!("{{\"url\":\"{u}\",\"archive_info\":{{}}}}")
-                    };
+                // PEP 610 三选一：可编辑目录写 dir_info{editable}，普通本地目录写 dir_info{}，
+                // 归档（wheel/sdist）写 archive_info{} —— 与 pip 的形态一致
+                let js = if editable && u.starts_with("file://") {
+                    format!("{{\"url\":\"{u}\",\"dir_info\":{{\"editable\":true}}}}")
+                } else if u.starts_with("file://") && !is_archive_url(u) {
+                    format!("{{\"url\":\"{u}\",\"dir_info\":{{}}}}")
+                } else {
+                    format!("{{\"url\":\"{u}\",\"archive_info\":{{}}}}")
+                };
                 let p = didir.join("direct_url.json");
                 put(&p, js.as_bytes())?;
                 inst.push((p, false));
@@ -846,6 +850,36 @@ pub struct FreezeOptions {
 /// freeze 默认跳过的包（pip 的 --all 语义）
 const FREEZE_SKIP: [&str; 4] = ["pip", "setuptools", "distribute", "wheel"];
 
+/// file:// URL -> 本地路径（顺带去掉尾部斜杠），百分号转义由 url crate 解码
+fn url_path(u: &str) -> Option<PathBuf> {
+    let p = url::Url::parse(u).ok()?.to_file_path().ok()?;
+    Some(p.components().collect())
+}
+
+/// 可编辑目录是带远端的 git 工作树时取 pip 的 `git+<远端>@<提交>` 形态，否则 None
+fn git_src(p: &Path) -> Option<String> {
+    let run = |a: &[&str]| -> Option<String> {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(p)
+            .args(a)
+            .output()
+            .ok()?;
+        if !o.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    };
+    let u = run(&["config", "--get", "remote.origin.url"])?;
+    let sha = run(&["rev-parse", "HEAD"])?;
+    Some(format!("git+{u}@{sha}"))
+}
+
 /// freeze 行：按 canonical name 排序，editable 写 -e
 pub fn freeze_lines(dists: &[InstalledDist], opts: &FreezeOptions) -> Vec<String> {
     let skip: HashSet<String> = opts
@@ -872,19 +906,93 @@ pub fn freeze_lines(dists: &[InstalledDist], opts: &FreezeOptions) -> Vec<String
         if opts.local_only && !d.editable {
             continue;
         }
-        if d.editable {
-            let u = d
-                .direct_url
-                .as_ref()
-                .map(|x| x.url.clone())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| ".".to_string());
-            out.push(format!("-e {u}"));
-        } else {
-            out.push(format!("{}=={}", d.display_name, d.version));
+        let du = d.direct_url.as_ref();
+        // VCS 源：`<vcs>+<url>@<commit_id>`，可编辑再套 -e 与 #egg
+        if let Some(vi) = du.and_then(|x| x.vcs_info.as_ref()) {
+            let mut s = format!(
+                "{}+{}",
+                vi.get("vcs").and_then(|x| x.as_str()).unwrap_or("git"),
+                du.map(|x| x.url.clone()).unwrap_or_default()
+            );
+            if let Some(c) = vi
+                .get("commit_id")
+                .and_then(|x| x.as_str())
+                .filter(|c| !c.is_empty())
+            {
+                s.push('@');
+                s.push_str(c);
+            }
+            out.push(if d.editable {
+                format!("-e {s}#egg={}", d.display_name)
+            } else {
+                format!("{} @ {s}", d.display_name)
+            });
+            continue;
         }
+        let loc = du.and_then(|x| url_path(&x.url));
+        if d.editable {
+            match loc.as_deref().and_then(git_src) {
+                // 可编辑的 git 工作树：pip 的 git+ 形态
+                Some(g) => out.push(format!("-e {g}#egg={}", d.display_name)),
+                None => {
+                    // pip 会给本地可编辑安装补一行来源注释
+                    if let Some(p) = loc.as_deref() {
+                        out.push(edit_note(d, p));
+                    }
+                    let s = loc
+                        .map(|p| normcase(&p))
+                        .or_else(|| du.map(|x| x.url.clone()).filter(|u| !u.is_empty()))
+                        .unwrap_or_else(|| ".".to_string());
+                    out.push(format!("-e {s}"));
+                }
+            }
+            continue;
+        }
+        // 普通本地目录安装：pip 打 `name @ file:///…`
+        if let Some(x) = du {
+            if x.dir_info.is_some() && !x.url.is_empty() {
+                out.push(format!("{} @ {}", d.display_name, x.url));
+                continue;
+            }
+        }
+        out.push(format!("{}=={}", d.display_name, d.version));
     }
     out
+}
+
+/// pip 对本地可编辑安装补的来源注释行
+fn edit_note(d: &InstalledDist, loc: &std::path::Path) -> String {
+    if loc.join(".git").exists() {
+        format!(
+            "# Editable Git install with no remote ({}=={})",
+            d.display_name, d.version
+        )
+    } else {
+        format!(
+            "# Editable install with no version control ({}=={})",
+            d.display_name, d.version
+        )
+    }
+}
+
+/// 本地 URL 是否指向归档
+fn is_archive_url(u: &str) -> bool {
+    let l = u.to_ascii_lowercase();
+    [".whl", ".tar.gz", ".tgz", ".zip", ".tar.bz2"]
+        .iter()
+        .any(|e| l.ends_with(e))
+}
+
+/// pip 的 os.path.normcase：Windows 下盘符小写
+fn normcase(p: &std::path::Path) -> String {
+    let s = p.display().to_string();
+    if cfg!(windows) {
+        let b = s.as_bytes();
+        if b.len() > 1 && b[1] == b':' && b[0].is_ascii_uppercase() {
+            return format!("{}{}", (b[0] as char).to_ascii_lowercase(), &s[1..]);
+        }
+    }
+    s
 }
 
 /// 返回 broken 依赖描述行（空 = 没问题）
@@ -1197,7 +1305,7 @@ mod tests {
             ..Default::default()
         };
         let it = Installer::new(&inf, &tags, sc.clone(), opts);
-        let out = it.install_wheel(&whl, true, None).unwrap();
+        let out = it.install_wheel(&whl, true, None, false).unwrap();
         assert_eq!(out.name, "demo");
         assert_eq!(out.version, "1.0");
         assert!(!out.reinstalled);
@@ -1284,7 +1392,7 @@ mod tests {
         let tags = TagSet::for_interp(&inf);
         let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
         let it = Installer::new(&inf, &tags, sc, InstallOptions::default());
-        let e = it.install_wheel(&p, false, None).unwrap_err();
+        let e = it.install_wheel(&p, false, None, false).unwrap_err();
         assert!(e.to_string().contains("unsafe path in wheel"));
     }
 
@@ -1300,7 +1408,7 @@ mod tests {
         let tags = TagSet::for_interp(&inf);
         let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
         let it = Installer::new(&inf, &tags, sc, InstallOptions::default());
-        let e = it.install_wheel(&whl, false, None).unwrap_err();
+        let e = it.install_wheel(&whl, false, None, false).unwrap_err();
         assert!(e
             .to_string()
             .contains("is not a supported wheel on this platform"));
@@ -1324,7 +1432,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let out = it.install_wheel(&whl, true, None).unwrap();
+        let out = it.install_wheel(&whl, true, None, false).unwrap();
         assert_eq!(out.name, "demo");
         assert!(out.files.is_empty());
         assert!(!sc.purelib.exists());
@@ -1358,6 +1466,12 @@ mod tests {
 
         // editable 从 direct_url.json 现读
         let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let du = format!(
+            "{{\"url\":\"{}\",\"dir_info\":{{\"editable\":true}}}}",
+            url::Url::from_directory_path(&proj).unwrap()
+        );
         let di = tmp.path().join("edit-1.0.dist-info");
         fs::create_dir_all(&di).unwrap();
         fs::write(
@@ -1365,16 +1479,21 @@ mod tests {
             "Metadata-Version: 2.1\nName: edit\nVersion: 1.0\n",
         )
         .unwrap();
-        fs::write(
-            di.join("direct_url.json"),
-            "{\"url\":\"file:///proj\",\"dir_info\":{\"editable\":true}}",
-        )
-        .unwrap();
+        fs::write(di.join("direct_url.json"), du).unwrap();
         let ed = metadata::list_installed(std::slice::from_ref(&tmp.path().to_path_buf())).unwrap();
         assert_eq!(ed.len(), 1);
         assert!(ed[0].editable);
         let l = freeze_lines(&ed, &FreezeOptions::default());
-        assert_eq!(l, vec!["-e file:///proj"]);
+        assert_eq!(
+            l,
+            vec![
+                format!(
+                    "# Editable install with no version control ({}=={})",
+                    ed[0].display_name, ed[0].version
+                ),
+                format!("-e {}", normcase(&proj))
+            ]
+        );
         let l = freeze_lines(
             &ed,
             &FreezeOptions {
@@ -1383,6 +1502,113 @@ mod tests {
             },
         );
         assert!(l.is_empty());
+    }
+
+    /// 可编辑与不可编辑的 direct_url 形态（PEP 610 三选一）
+    #[test]
+    fn wheel_direct_url_shape() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let whl = demo_wheel(tmp.path(), "demo-1.0-py3-none-any.whl", "py3-none-any");
+        let tags = TagSet::for_interp(&inf);
+        let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
+        let opts = InstallOptions {
+            compile: false,
+            no_warn_script_location: true,
+            ..Default::default()
+        };
+        let it = Installer::new(&inf, &tags, sc.clone(), opts);
+        let f = sc
+            .purelib
+            .join("demo-1.0.dist-info")
+            .join("direct_url.json");
+        // 普通本地目录：dir_info{}（与 pip 一致，不是 archive_info）
+        it.install_wheel(&whl, true, Some("file:///proj"), false)
+            .unwrap();
+        let t = fs::read_to_string(&f).unwrap();
+        assert!(t.contains("dir_info"), "{t}");
+        assert!(!t.contains("\"editable\":true"), "{t}");
+        assert!(!t.contains("archive_info"), "{t}");
+        // 本地归档：archive_info
+        it.install_wheel(
+            &whl,
+            true,
+            Some("file:///x/demo-1.0-py3-none-any.whl"),
+            false,
+        )
+        .unwrap();
+        let t = fs::read_to_string(&f).unwrap();
+        assert!(t.contains("archive_info"), "{t}");
+        // 可编辑目录安装：dir_info{editable:true}
+        it.install_wheel(&whl, true, Some("file:///proj"), true)
+            .unwrap();
+        let t = fs::read_to_string(&f).unwrap();
+        assert!(t.contains("dir_info"), "{t}");
+        assert!(t.contains("\"editable\":true"), "{t}");
+        assert!(!t.contains("archive_info"), "{t}");
+    }
+
+    /// direct_url 四种形态的 freeze 行
+    #[test]
+    fn freeze_direct_url_forms() {
+        let mut a = dist("vcs1", "0.1.0", &[]);
+        a.direct_url = Some(metadata::DirectUrl {
+            url: "file:///r".into(),
+            dir_info: None,
+            vcs_info: Some(serde_json::json!({"vcs": "git", "commit_id": "abc"})),
+        });
+        // 非可编辑 VCS
+        assert_eq!(
+            freeze_lines(&[a.clone()], &FreezeOptions::default()),
+            vec!["vcs1 @ git+file:///r@abc"]
+        );
+        // commit_id 缺失时不留 @
+        let mut f = a.clone();
+        f.direct_url.as_mut().unwrap().vcs_info = Some(serde_json::json!({"vcs": "git"}));
+        assert_eq!(
+            freeze_lines(&[f], &FreezeOptions::default()),
+            vec!["vcs1 @ git+file:///r"]
+        );
+        // 可编辑 VCS：带 #egg，requested_revision 不参与
+        let mut b = a.clone();
+        b.editable = true;
+        b.direct_url.as_mut().unwrap().vcs_info = Some(
+            serde_json::json!({"vcs": "git", "commit_id": "abc", "requested_revision": "main"}),
+        );
+        assert_eq!(
+            freeze_lines(&[b], &FreezeOptions::default()),
+            vec!["-e git+file:///r@abc#egg=vcs1"]
+        );
+        // 普通本地目录安装：pip 打 `name @ file:///…`
+        let mut c = dist("plain1", "0.1.0", &[]);
+        c.direct_url = Some(metadata::DirectUrl {
+            url: "file:///p".into(),
+            dir_info: Some(serde_json::json!({})),
+            vcs_info: None,
+        });
+        assert_eq!(
+            freeze_lines(&[c], &FreezeOptions::default()),
+            vec!["plain1 @ file:///p"]
+        );
+        // 可编辑目录：-e <本地路径>
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        let mut d = dist("dir1", "0.1.0", &[]);
+        d.editable = true;
+        d.direct_url = Some(metadata::DirectUrl {
+            url: url::Url::from_directory_path(&proj).unwrap().to_string(),
+            dir_info: Some(serde_json::json!({"editable": true})),
+            vcs_info: None,
+        });
+        let note = format!(
+            "# Editable install with no version control ({}=={})",
+            d.display_name, d.version
+        );
+        assert_eq!(
+            freeze_lines(&[d], &FreezeOptions::default()),
+            vec![note, format!("-e {}", normcase(&proj))]
+        );
     }
 
     #[test]

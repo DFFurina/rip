@@ -2,6 +2,19 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.3.0] - 2026-12-08
+
+### Added
+
+- PEP 660 可编辑安装：`install -e/--editable <本地目录>`（含 requirements 文件里的 `-e` 条目）走后端 `build_editable`，产出 `*-0.editable-py3-none-any.whl` 并写 `direct_url.json` 的 `dir_info.editable`；后端没有该钩子时回退普通 wheel 并打 `WARNING: editable installs are built as regular wheels`。
+- VCS 依赖：`git+http`/`git+https`/`git+ssh`/`git+git`/`git+file` 支持 `@rev`（含裸 sha）、`#egg=`、`#subdirectory=`；非可编辑安装按 PEP 610 写 `vcs_info`，可编辑安装克隆到 `<cache>/src/<name>` 并按 `dir_info` 记录。`rip wheel` 与 `-r` 文件同样接受 VCS 输入。
+
+### Fixed
+
+- `-e/--editable` 此前只被解析、未真正生效（等于没装）：现在真正构建可编辑 wheel 并安装。
+- 普通（非可编辑）本地目录安装不再被标成 editable：`install_wheel` 的可编辑标志改由调用方 `Plan.editable` 给出，不再按 URL 猜；`rip list --editable` 与 `rip freeze` 不再误报。
+- `freeze` 对 editable/VCS 安装的行形态对齐 pip：可编辑目录先补 pip 的来源注释行（有 `.git` 打 `# Editable Git install with no remote`，否则 `# Editable install with no version control`）再输出 `-e <本地路径>`（盘符按 pip 的 `normcase` 转小写、百分号转义解码），普通本地目录 `<name> @ file:///…`（`direct_url.json` 写 `dir_info{}`，不再是 `archive_info`），非可编辑 VCS `<name> @ git+<url>@<commit_id>`，可编辑 VCS `-e git+<url>@<commit_id>#egg=<name>`；可编辑目录本身是带远端的 git 工作树时，同 pip 用该目录的 remote 与 HEAD 拼 `git+` 形态。
+
 ## [0.2.0] - 2026-12-08
 
 ### Added
@@ -70,3 +83,4 @@
 [0.1.2]: https://github.com/DFFurina/rip/releases/tag/v0.1.2
 [0.1.3]: https://github.com/DFFurina/rip/releases/tag/v0.1.3
 [0.2.0]: https://github.com/DFFurina/rip/releases/tag/v0.2.0
+[0.3.0]: https://github.com/DFFurina/rip/releases/tag/v0.3.0
