@@ -1369,10 +1369,12 @@ mod tests {
         fs::write(six.join("six-1.16.0.tar.gz"), b"sdistdata").unwrap();
         fs::write(six.join("readme.txt"), b"x").unwrap();
         let base = url::Url::from_file_path(&idx).unwrap().to_string();
-        let mut cfg = IndexConfig::default();
-        cfg.index_url = base;
-        cfg.no_cache = true;
-        cfg.quiet = true;
+        let cfg = IndexConfig {
+            index_url: base,
+            no_cache: true,
+            quiet: true,
+            ..Default::default()
+        };
         let c = IndexClient::new(cfg);
         let ls = c.project_files("Six").unwrap();
         assert_eq!(ls.len(), 2);
@@ -1381,9 +1383,11 @@ mod tests {
             .any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
         assert!(ls.iter().all(|l| l.url.starts_with("file://")));
 
-        let mut cfg2 = IndexConfig::default();
-        cfg2.find_links = vec![six.to_string_lossy().to_string()];
-        cfg2.quiet = true;
+        let cfg2 = IndexConfig {
+            find_links: vec![six.to_string_lossy().to_string()],
+            quiet: true,
+            ..Default::default()
+        };
         let c2 = IndexClient::new(cfg2);
         let fl = c2.find_links_files("six").unwrap();
         assert_eq!(fl.len(), 2);
@@ -1398,10 +1402,12 @@ mod tests {
         fs::create_dir_all(&six).unwrap();
         let whl = six.join("six-1.16.0-py2.py3-none-any.whl");
         fs::write(&whl, b"wheeldata").unwrap();
-        let mut cfg = IndexConfig::default();
-        cfg.index_url = url::Url::from_file_path(&idx).unwrap().to_string();
-        cfg.no_cache = true;
-        cfg.quiet = true;
+        let cfg = IndexConfig {
+            index_url: url::Url::from_file_path(&idx).unwrap().to_string(),
+            no_cache: true,
+            quiet: true,
+            ..Default::default()
+        };
         let c = IndexClient::new(cfg);
         let ls = c.project_files("six").unwrap();
         let out = t.path().join("out");
@@ -1421,9 +1427,11 @@ mod tests {
         fs::create_dir_all(&six).unwrap();
         let whl = six.join("six-1.16.0-py2.py3-none-any.whl");
         fs::write(&whl, b"wheeldata").unwrap();
-        let mut cfg = IndexConfig::default();
-        cfg.index_url = url::Url::from_file_path(&idx).unwrap().to_string();
-        cfg.quiet = true;
+        let cfg = IndexConfig {
+            index_url: url::Url::from_file_path(&idx).unwrap().to_string(),
+            quiet: true,
+            ..Default::default()
+        };
         let c = IndexClient::with_root(cfg, t.path().join("cache"));
         let ls = c.project_files("six").unwrap();
         let p = c.download(&ls[0], &t.path().join("out1")).unwrap();

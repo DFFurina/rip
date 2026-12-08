@@ -912,8 +912,8 @@ mod tests {
     #[test]
     fn marker_in() {
         assert!(mk("\"x\" in \"xyz\"").evaluate(&env(&[])));
-        assert!(mk("\"xyz\" in \"x\"").evaluate(&env(&[])) == false);
-        assert!(mk("\"x\" not in \"xyz\"").evaluate(&env(&[])) == false);
+        assert!(!mk("\"xyz\" in \"x\"").evaluate(&env(&[])));
+        assert!(!mk("\"x\" not in \"xyz\"").evaluate(&env(&[])));
         assert!(mk("\"py\" not in \"xyz\"").evaluate(&env(&[])));
         assert!(mk("\"3.1\" in \"3.10\"").evaluate(&env(&[])));
     }
