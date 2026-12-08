@@ -41,81 +41,73 @@ function Quote-Arg([string]$s) {
 }
 
 # 跑一个进程，返回 @{ rc; out; err; timedOut; launchError; cmd }
+# 用 ProcessStartInfo 而不是 Start-Process：PassThru 拿不到退出码
 function Invoke-Proc {
     param(
         [string]$Path,
         [string[]]$Arg,
         [string]$Cwd,
         [int]$Timeout = 180000,
-        [string]$Stdin = '',
-        [string]$OutDir = ''
+        [string]$Stdin = ''
     )
     $res = @{ rc = -1; out = ''; err = ''; timedOut = $false; launchError = ''; cmd = '' }
     if (-not (Test-Path -LiteralPath $Path)) { $res.launchError = 'not found: ' + $Path; return $res }
-    if ([string]::IsNullOrEmpty($OutDir)) { $OutDir = Join-Path $tmpRoot 'proc' }
-    if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
     if (-not (Test-Path -LiteralPath $Cwd)) { $Cwd = $root }
 
     $cmdline = ((@($Arg) | ForEach-Object { Quote-Arg $_ }) -join ' ')
     $res.cmd = (Quote-Arg $Path) + ' ' + $cmdline
 
-    $so = Join-Path $OutDir 'stdout.txt'
-    $se = Join-Path $OutDir 'stderr.txt'
-    Remove-Item -LiteralPath $so, $se -Force -ErrorAction SilentlyContinue
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.Arguments = $cmdline
+    $psi.WorkingDirectory = $Cwd
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
-    $opts = @{
-        FilePath               = $Path
-        ArgumentList           = $cmdline
-        WorkingDirectory       = $Cwd
-        NoNewWindow            = $true
-        RedirectStandardOutput = $so
-        RedirectStandardError  = $se
-        PassThru               = $true
-    }
-    if ($Stdin -ne '') {
-        $si = Join-Path $OutDir 'stdin.txt'
-        Set-Content -LiteralPath $si -Value $Stdin -Encoding ASCII
-        $opts.RedirectStandardInput = $si
-    }
+    $pr = New-Object System.Diagnostics.Process
+    $pr.StartInfo = $psi
+    try { $null = $pr.Start() } catch { $res.launchError = $_.Exception.Message; return $res }
 
-    try { $p = Start-Process @opts } catch { $res.launchError = $_.Exception.Message; return $res }
+    # 先挂异步读，避免管道写满卡死
+    $tOut = $pr.StandardOutput.ReadToEndAsync()
+    $tErr = $pr.StandardError.ReadToEndAsync()
+    try {
+        if ($Stdin -ne '') { $pr.StandardInput.Write($Stdin) }
+        $pr.StandardInput.Close()
+    }
+    catch { }
 
     $done = $false
-    try { $done = $p.WaitForExit($Timeout) } catch { }
+    try { $done = $pr.WaitForExit($Timeout) } catch { }
     if (-not $done) {
         $res.timedOut = $true
-        try { & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $p.Id | Out-Null } catch { }
-        try { $p.WaitForExit(5000) | Out-Null } catch { }
+        try { & "$env:SystemRoot\System32\taskkill.exe" /T /F /PID $pr.Id | Out-Null } catch { }
+        try { $pr.WaitForExit(5000) | Out-Null } catch { }
     }
-    try { $res.rc = $p.ExitCode } catch { $res.rc = -999 }
-
-    if (Test-Path -LiteralPath $so) { $res.out = (Get-Content -LiteralPath $so -Raw -Encoding UTF8) }
-    if (Test-Path -LiteralPath $se) { $res.err = (Get-Content -LiteralPath $se -Raw -Encoding UTF8) }
+    try { $res.rc = $pr.ExitCode } catch { $res.rc = -999 }
+    try { $res.out = $tOut.Result } catch { }
+    try { $res.err = $tErr.Result } catch { }
     if ($null -eq $res.out) { $res.out = '' }
     if ($null -eq $res.err) { $res.err = '' }
+    try { $pr.Dispose() } catch { }
     return $res
 }
 
 # setup / teardown 里跑一条 rip 命令
 function Invoke-RipStep {
     param([string[]]$Arg, $ctx, [int]$Timeout = 180000)
-    $d = Join-Path $ctx.Tmp ('step-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-    New-Item -ItemType Directory -Force -Path $d | Out-Null
-    return Invoke-Proc -Path $script:useRip -Arg $Arg -Cwd $ctx.Root -Timeout $Timeout -OutDir $d
+    return Invoke-Proc -Path $script:useRip -Arg $Arg -Cwd $ctx.Root -Timeout $Timeout
 }
 
 function Expand-Tpl([string]$s, $ctx) {
     if ($null -eq $s) { return $s }
-    $t = $s
-    $t = $t -replace '\{ROOT\}', [regex]::Escape($ctx.Root)
-    $t = $t -replace '\{RIP\}', [regex]::Escape($ctx.Rip)
-    $t = $t -replace '\{VENV\}', [regex]::Escape($ctx.Venv)
-    $t = $t -replace '\{PY\}', [regex]::Escape($ctx.Py)
-    $t = $t -replace '\{TMP\}', [regex]::Escape($ctx.Tmp)
-    $t = $t -replace '\{DL\}', [regex]::Escape($ctx.Dl)
-    $t = $t -replace '\{TGT\}', [regex]::Escape($ctx.Tgt)
-    $t = $t -replace '\{CFG\}', [regex]::Escape($ctx.Cfg)
-    $t = $t -replace '\{CACHE\}', [regex]::Escape($ctx.Cache)
+    $t = $s.Replace('{ROOT}', $ctx.Root).Replace('{RIP}', $ctx.Rip).Replace('{VENV}', $ctx.Venv).Replace('{PY}', $ctx.Py)
+    $t = $t.Replace('{TMP}', $ctx.Tmp).Replace('{DL}', $ctx.Dl).Replace('{TGT}', $ctx.Tgt).Replace('{CFG}', $ctx.Cfg).Replace('{CACHE}', $ctx.Cache)
     return $t
 }
 
@@ -200,7 +192,7 @@ function Invoke-OneCase {
             $cwd = $root
             if ($c.cwd) { $cwd = Expand-Tpl $c.cwd $ctx }
 
-            $pr = Invoke-Proc -Path $exe -Arg $a -Cwd $cwd -Timeout $c.timeout -Stdin $c.stdin -OutDir $tmp
+            $pr = Invoke-Proc -Path $exe -Arg $a -Cwd $cwd -Timeout $c.timeout -Stdin $c.stdin
             $r.cmd = $pr.cmd
             $r.rc = $pr.rc
 

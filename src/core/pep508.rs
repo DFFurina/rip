@@ -650,6 +650,23 @@ fn lookup(e: &Expr, env: &MarkerEnv) -> Option<String> {
     }
 }
 
+/// ~=X.Y：候选 >= X.Y 且去掉末段的 release 前缀一致
+fn compat(c: &Version, s: &Version) -> bool {
+    if c.epoch != s.epoch || !(c >= s) {
+        return false;
+    }
+    let mut pre = s.release.clone();
+    if pre.len() > 1 {
+        pre.pop();
+    }
+    let mut p = c.release.clone();
+    p.truncate(pre.len());
+    while p.len() < pre.len() {
+        p.push(0);
+    }
+    p == pre
+}
+
 /// 比较语义：两边都能当版本就按版本比，否则按小写字符串比；in/not in 走子串
 fn eval_cmp(l: &Expr, op: &CmpOp, r: &Expr, env: &MarkerEnv) -> bool {
     let (lv, rv) = match (lookup(l, env), lookup(r, env)) {
@@ -670,9 +687,7 @@ fn eval_cmp(l: &Expr, op: &CmpOp, r: &Expr, env: &MarkerEnv) -> bool {
             CmpOp::Le => x <= y,
             CmpOp::Gt => x > y,
             CmpOp::Ge => x >= y,
-            CmpOp::Compatible => SpecifierSet::parse(&format!("~={rv}"))
-                .map(|s| s.contains_any_pre(&x, true))
-                .unwrap_or(false),
+            CmpOp::Compatible => compat(&x, &y),
             _ => false,
         };
     }
@@ -948,7 +963,13 @@ mod tests {
     fn marker_compatible() {
         assert!(mk("python_version ~= \"3.9\"").evaluate(&env(&[("python_version", "3.9")])));
         assert!(mk("python_version ~= \"3.9\"").evaluate(&env(&[("python_version", "3.11")])));
-        assert!(!mk("python_version ~= \"3.8\"").evaluate(&env(&[("python_version", "3.9")])));
+        assert!(mk("python_version ~= \"3.8\"").evaluate(&env(&[("python_version", "3.9")])));
+        assert!(!mk("python_version ~= \"3.9\"").evaluate(&env(&[("python_version", "3.8")])));
+        assert!(!mk("python_version ~= \"3.9\"").evaluate(&env(&[("python_version", "4.0")])));
+        assert!(mk("python_full_version ~= \"3.9.1\"")
+            .evaluate(&env(&[("python_full_version", "3.9.5")])));
+        assert!(!mk("python_full_version ~= \"3.9.1\"")
+            .evaluate(&env(&[("python_full_version", "3.10.0")])));
         // 非版本操作数下 ~= 恒为 false
         assert!(!mk("os_name ~= \"posix\"").evaluate(&env(&[("os_name", "posix")])));
     }

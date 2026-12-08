@@ -347,6 +347,29 @@ fn split_name_ver(stem: &str) -> (String, String) {
     }
 }
 
+/// 版本近似比较：段按数值优先，用于同名目录取最大版本
+fn ver_gt(a: &str, b: &str) -> bool {
+    let seg = |s: &str| -> Vec<(u64, String)> {
+        s.split(|c: char| !c.is_alphanumeric())
+            .filter(|x| !x.is_empty())
+            .map(|x| match x.parse::<u64>() {
+                Ok(n) => (n, String::new()),
+                Err(_) => (0, x.to_lowercase()),
+            })
+            .collect()
+    };
+    let (x, y) = (seg(a), seg(b));
+    for i in 0..x.len().max(y.len()) {
+        match (x.get(i), y.get(i)) {
+            (Some(l), Some(r)) if l == r => continue,
+            (Some(l), Some(r)) => return l > r,
+            (Some(_), None) => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// 读 CRLF 或 LF 文本文件，失败返回 None
 fn read_text(p: &Path) -> Option<String> {
     fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -439,10 +462,15 @@ pub fn list_installed(paths: &[PathBuf]) -> Result<Vec<InstalledDist>> {
         ds.sort();
         for dn in ds {
             let d = build_dist(&p.join(&dn), &dn);
-            if out.iter().any(|x| x.name == d.name) {
-                continue;
+            // 按 canonical name 去重，同名取版本最大
+            match out.iter_mut().find(|x| x.name == d.name) {
+                Some(old) => {
+                    if ver_gt(&d.version, &old.version) {
+                        *old = d;
+                    }
+                }
+                None => out.push(d),
             }
-            out.push(d);
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -655,15 +683,18 @@ mod tests {
         fs::create_dir_all(&ei).unwrap();
         fs::write(ei.join("PKG-INFO"), "Name: Foo.Bar-baz\nVersion: 2.0\n").unwrap();
         // 无元数据：回退目录名
-        let ek = d.path().join("no_meta-3-1.egg-info");
+        let ek = d.path().join("no_meta-3.1.egg-info");
         fs::create_dir_all(&ek).unwrap();
 
         let ds = list_installed(&[d.path().to_path_buf()]).unwrap();
         assert_eq!(ds.len(), 3);
         assert_eq!(ds[0].name, "foo-bar-baz");
         assert_eq!(ds[0].version, "2.0");
-        assert_eq!(ds[1].name, "no-meta-3");
-        assert_eq!(ds[1].version, "1");
+        assert_eq!(ds[1].name, "no-meta");
+        assert_eq!(ds[1].version, "3.1");
+        // 目录名回退：名字取最短，版本含构建尾巴
+        assert_eq!(split_name_ver("foo-1.0-py3.12"), ("foo".to_string(), "1.0-py3.12".to_string()));
+        assert_eq!(split_name_ver("nodash"), ("nodash".to_string(), String::new()));
         let x = &ds[2];
         assert_eq!(x.name, "x");
         assert_eq!(x.display_name, "X");

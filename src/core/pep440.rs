@@ -494,11 +494,14 @@ impl Specifier {
                 if !(prospect.public() >= self.version) {
                     return false;
                 }
-                let mut prefix_release = self.version.release.clone();
-                prefix_release.pop();
+                // ~=X.Y[.Z] 等价于 >=X.Y[.Z] 且前缀匹配 X.Y.*（去掉最后一段）
+                let mut rel = self.version.release.clone();
+                rel.pop();
+                let n = rel.len().max(1);
                 let mut spec = self.clone();
-                spec.version.release = prefix_release;
-                spec.wildcard = Some(spec.version.release.len().max(1));
+                spec.op = Op::Eq;
+                spec.version.release = rel;
+                spec.wildcard = Some(n);
                 spec.contains(prospect, Some(true))
             }
         }

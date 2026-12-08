@@ -329,15 +329,21 @@ mod tests {
 
     #[test]
     fn probe_default() {
-        let exe = match default_python() {
-            Ok(e) => e,
-            Err(_) => return,
-        };
+        if probe("python").is_err() && probe("python3").is_err() {
+            return; // 本机没有可用 python
+        }
+        let exe = default_python().expect("python 在 PATH 上时 default_python 应成功");
         let info = probe(&exe).unwrap();
         assert_eq!(info.major, 3);
         assert!(!info.ext_suffix.is_empty());
+        assert!(!info.executable.is_empty());
+        assert!(!info.sys_path.is_empty());
         assert!(info.py_version_nodot.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(info.py_version_nodot, info.python_version_nodot());
+        assert_eq!(
+            info.py_version_nodot,
+            format!("{}{}", info.major, info.minor)
+        );
     }
 
     #[test]
@@ -351,12 +357,14 @@ mod tests {
 
     #[test]
     fn version_of() {
-        let exe = match default_python() {
-            Ok(e) => e,
-            Err(_) => return,
-        };
-        let (a, _, _) = python_version_of(&exe).unwrap();
-        assert_eq!(a, 3);
+        if probe("python").is_err() && probe("python3").is_err() {
+            return;
+        }
+        let exe = default_python().unwrap();
+        let (a, b, c) = python_version_of(&exe).unwrap();
+        let i = probe(&exe).unwrap();
+        assert_eq!((a, b, c), (i.major, i.minor, i.micro));
+        assert!(a >= 3);
     }
 
     #[test]

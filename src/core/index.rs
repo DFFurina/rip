@@ -1210,6 +1210,10 @@ mod tests {
         assert!(!c.has_wheel("six-1.16.0-py2.py3-none-any.whl"));
         assert!(c.has_wheel("six-1.17.0-py2.py3-none-any.whl"));
         assert_eq!(c.remove("REQUESTS*").unwrap().0, 1);
+        let rest = c.list().unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].name, "six-1.17.0-py2.py3-none-any.whl");
+        assert_eq!(c.remove("*").unwrap().0, 1);
         assert!(c.list().unwrap().is_empty());
     }
 
@@ -1305,5 +1309,20 @@ mod tests {
         }
         assert!(!ls.is_empty());
         assert!(ls.iter().any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
+    }
+
+    #[test]
+    #[ignore]
+    fn net_download_six() {
+        let t = tempfile::tempdir().unwrap();
+        let c = IndexClient::with_root(IndexConfig::default(), t.path().join("cache"));
+        let ls = c.project_files("six").unwrap();
+        let l = ls.iter().find(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl").unwrap();
+        assert!(link_sha256(l).is_some());
+        let p = c.download(l, &t.path().join("out")).unwrap();
+        let n = fs::metadata(&p).unwrap().len();
+        println!("downloaded {} bytes -> {} ({})", n, p.display(), human(n));
+        assert_eq!(sha256_file(&p).unwrap(), link_sha256(l).unwrap());
+        assert!(c.cache.has_wheel(&l.filename));
     }
 }

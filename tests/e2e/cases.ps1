@@ -218,7 +218,7 @@ function Get-RipCases {
             -SkipMatch @('(?i)(could not find|connection|timed out|timeout|ssl|proxy|network)') `
             -Validate {
                 param($ctx, $out)
-                $r = Invoke-Proc -Path $ctx.Py -Arg @('-c', "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('six') else 3)") -Cwd $ctx.Root -Timeout 60000 -OutDir (Join-Path $ctx.Tmp 'probe')
+                $r = Invoke-Proc -Path $ctx.Py -Arg @('-c', "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('six') else 3)") -Cwd $ctx.Root -Timeout 60000
                 if ($r.rc -eq 0) { return 'six got installed by --dry-run' }
                 return ''
             })
@@ -274,8 +274,7 @@ function Get-RipCases {
             -SkipIf {
                 param($ctx)
                 if (-not $script:sysPy) { return 'python not in PATH' }
-                $d = Join-Path $ctx.Tmp 'probe'
-                $r = Invoke-Proc -Path $script:sysPy -Arg @('-c', 'import rip_cli') -Cwd $ctx.Root -Timeout 60000 -OutDir $d
+                $r = Invoke-Proc -Path $script:sysPy -Arg @('-c', 'import rip_cli') -Cwd $ctx.Root -Timeout 60000
                 if ($r.rc -ne 0) { return 'rip_cli module not importable' }
                 return ''
             })

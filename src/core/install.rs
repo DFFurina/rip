@@ -1,1 +1,1247 @@
-// 占位：由 subagent installer 写入
+// wheel 安装 / 卸载 / freeze / check / show 与表格输出
+use crate::core::error::{Result, RipError};
+use crate::core::metadata::{self, InstalledDist};
+use crate::core::pep425::TagSet;
+use crate::core::pep440::Version;
+use crate::core::pep508::Requirement;
+use crate::core::pyenv::InterpInfo;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// 安装位置布局
+#[derive(Debug, Clone)]
+pub struct Scheme {
+    pub purelib: PathBuf,
+    pub platlib: PathBuf,
+    pub scripts: PathBuf,
+    pub data: PathBuf,
+    pub headers: PathBuf,
+    pub include: PathBuf,
+    pub prefix: PathBuf,
+}
+
+/// 平台 include 子目录名
+fn inc_dir() -> &'static str {
+    if cfg!(windows) {
+        "Include"
+    } else {
+        "include"
+    }
+}
+
+/// --target：所有目录落在同一棵树
+fn flat_scheme(info: &InterpInfo, t: &Path) -> Scheme {
+    let t = t.to_path_buf();
+    let inc = if info.include.is_empty() {
+        t.join(inc_dir())
+    } else {
+        PathBuf::from(&info.include)
+    };
+    Scheme {
+        purelib: t.clone(),
+        platlib: t.clone(),
+        scripts: t.join(if cfg!(windows) { "Scripts" } else { "bin" }),
+        data: t.clone(),
+        headers: inc.clone(),
+        include: inc,
+        prefix: if info.prefix.is_empty() {
+            t
+        } else {
+            PathBuf::from(&info.prefix)
+        },
+    }
+}
+
+/// --user：Windows 走 %APPDATA%\Python\Python<mm>，Unix 走 ~/.local
+fn user_scheme(info: &InterpInfo) -> Result<Scheme> {
+    let mm = format!("{}{}", info.major, info.minor);
+    if cfg!(windows) {
+        let app = dirs::config_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate %APPDATA%"))?;
+        let base = app.join("Python").join(format!("Python{mm}"));
+        let sp = base.join("site-packages");
+        return Ok(Scheme {
+            purelib: sp.clone(),
+            platlib: sp,
+            scripts: base.join("Scripts"),
+            data: base.clone(),
+            headers: base.join("Include"),
+            include: base.join("Include"),
+            prefix: base,
+        });
+    }
+    let home = dirs::home_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate home directory"))?;
+    let base = home.join(".local");
+    let py = format!("python{}.{}", info.major, info.minor);
+    let sp = base.join("lib").join(&py).join("site-packages");
+    let inc = base.join("include").join(&py);
+    Ok(Scheme {
+        purelib: sp.clone(),
+        platlib: sp,
+        scripts: base.join("bin"),
+        data: base.clone(),
+        headers: inc.clone(),
+        include: inc,
+        prefix: base,
+    })
+}
+
+/// --prefix：Unix 展开 lib/python<X.Y>/site-packages，Windows 直接用该目录
+fn prefix_scheme(info: &InterpInfo, p: &Path) -> Scheme {
+    let p = p.to_path_buf();
+    if cfg!(windows) {
+        return Scheme {
+            purelib: p.clone(),
+            platlib: p.clone(),
+            scripts: p.join("Scripts"),
+            data: p.clone(),
+            headers: p.join("Include"),
+            include: p.join("Include"),
+            prefix: p,
+        };
+    }
+    let sp = p
+        .join("lib")
+        .join(format!("python{}.{}", info.major, info.minor))
+        .join("site-packages");
+    Scheme {
+        purelib: sp.clone(),
+        platlib: sp,
+        scripts: p.join("bin"),
+        data: p.clone(),
+        headers: p.join("include"),
+        include: p.join("include"),
+        prefix: p,
+    }
+}
+
+/// 解析目标位置；target=--target 目录，user=--user，prefix=--prefix
+pub fn scheme_for(
+    info: &InterpInfo,
+    target: Option<&Path>,
+    user: bool,
+    prefix: Option<&Path>,
+) -> Result<Scheme> {
+    if let Some(t) = target {
+        return Ok(flat_scheme(info, t));
+    }
+    if user {
+        return user_scheme(info);
+    }
+    if let Some(p) = prefix {
+        return Ok(prefix_scheme(info, p));
+    }
+    let prefix = PathBuf::from(&info.prefix);
+    let inc = if info.include.is_empty() {
+        prefix.join(inc_dir())
+    } else {
+        PathBuf::from(&info.include)
+    };
+    Ok(Scheme {
+        purelib: PathBuf::from(&info.purelib),
+        platlib: PathBuf::from(&info.platlib),
+        scripts: PathBuf::from(&info.scripts),
+        data: PathBuf::from(&info.data),
+        headers: inc.clone(),
+        include: inc,
+        prefix,
+    })
+}
+
+/// 列出 site-packages 搜索路径（用于 list/show/freeze）
+pub fn installed_paths(info: &InterpInfo, target: Option<&Path>, user: bool) -> Result<Vec<PathBuf>> {
+    if let Some(t) = target {
+        return Ok(vec![t.to_path_buf()]);
+    }
+    let sc = scheme_for(info, None, user, None)?;
+    let mut v = vec![sc.purelib.clone()];
+    if sc.platlib != sc.purelib {
+        v.push(sc.platlib);
+    }
+    Ok(v)
+}
+
+/// 安装开关
+#[derive(Debug, Clone)]
+pub struct InstallOptions {
+    pub upgrade: bool,
+    pub force_reinstall: bool,
+    pub ignore_installed: bool,
+    pub compile: bool,
+    pub quiet: bool,
+    pub verbose: u8,
+    pub dry_run: bool,
+    pub no_warn_script_location: bool,
+    pub no_warn_script_location_alt: bool,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        InstallOptions {
+            upgrade: false,
+            force_reinstall: false,
+            ignore_installed: false,
+            compile: true,
+            quiet: false,
+            verbose: 0,
+            dry_run: false,
+            no_warn_script_location: false,
+            no_warn_script_location_alt: false,
+        }
+    }
+}
+
+/// 单个 wheel 的安装结果
+#[derive(Debug, Clone, Default)]
+pub struct InstallOutcome {
+    pub name: String,
+    pub version: String,
+    pub files: Vec<PathBuf>,
+    pub scripts: Vec<PathBuf>,
+    pub reinstalled: bool,
+}
+
+pub struct Installer<'a> {
+    pub info: &'a InterpInfo,
+    pub tags: &'a TagSet,
+    pub scheme: Scheme,
+    pub opts: InstallOptions,
+}
+
+// ---- 小工具 ----
+
+/// urlsafe base64 无 padding
+fn b64u(d: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut s = String::with_capacity((d.len() + 2) / 3 * 4);
+    for c in d.chunks(3) {
+        let b1 = *c.get(1).unwrap_or(&0) as u32;
+        let b2 = *c.get(2).unwrap_or(&0) as u32;
+        let n = ((c[0] as u32) << 16) | (b1 << 8) | b2;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        if c.len() > 1 {
+            s.push(T[(n >> 6) as usize & 63] as char);
+        }
+        if c.len() > 2 {
+            s.push(T[n as usize & 63] as char);
+        }
+    }
+    s
+}
+
+/// RECORD 用的 sha256 摘要
+fn sha256_b64(d: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(d);
+    b64u(&h.finalize())
+}
+
+/// 路径统一成 / 分隔
+fn slash(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// 拒绝绝对路径与 .. 段
+fn unsafe_rel(n: &str) -> bool {
+    let n = n.replace('\\', "/");
+    if n.is_empty() || n.starts_with('/') {
+        return true;
+    }
+    for c in n.split('/') {
+        if c == ".." {
+            return true;
+        }
+        if c.len() >= 2 && c.as_bytes()[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+/// 建父目录后落盘
+fn put(dst: &Path, data: &[u8]) -> Result<()> {
+    if let Some(d) = dst.parent() {
+        fs::create_dir_all(d)?;
+    }
+    fs::write(dst, data)?;
+    Ok(())
+}
+
+/// 取 zip 里的文本条目
+fn read_entry(zip: &mut zip::ZipArchive<File>, name: &str) -> Option<String> {
+    let mut f = zip.by_name(name).ok()?;
+    let mut s = String::new();
+    f.read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+/// `<name>-<ver>` 拆成包名与版本
+fn split_stem(s: &str) -> (String, String) {
+    match s.rfind('-') {
+        Some(i) if i + 1 < s.len() => (s[..i].to_string(), s[i + 1..].to_string()),
+        _ => (s.to_string(), String::new()),
+    }
+}
+
+/// 解析 `mod.sub:func [extra]`
+fn split_ep(v: &str) -> Option<(String, String, Vec<String>)> {
+    let (md, rest) = v.trim().split_once(':')?;
+    let md = md.trim();
+    let rest = rest.trim();
+    let cut = rest
+        .find(|c: char| c == '[' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    let attr = rest[..cut].trim();
+    if md.is_empty() || attr.is_empty() {
+        return None;
+    }
+    let tail = rest[cut..].replace(['[', ']'], " ");
+    let extra: Vec<String> = tail
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    Some((md.to_string(), attr.to_string(), extra))
+}
+
+/// gui_scripts 优先 pythonw.exe
+fn gui_py(py: &str) -> String {
+    let w = py.replace("python.exe", "pythonw.exe");
+    if w != py && Path::new(&w).exists() {
+        w
+    } else {
+        py.to_string()
+    }
+}
+
+/// 依赖名，解析失败时手工截断
+fn req_name(r: &str) -> Option<String> {
+    if let Ok(req) = Requirement::parse(r) {
+        return Some(req.name);
+    }
+    let t = r.trim();
+    let cut = t
+        .find(|c: char| c.is_whitespace() || matches!(c, '[' | '<' | '>' | '=' | '!' | '~' | ';' | '('))
+        .unwrap_or(t.len());
+    let n = t[..cut].trim();
+    if n.is_empty() {
+        None
+    } else {
+        Some(n.to_string())
+    }
+}
+
+/// 读 METADATA 的 Metadata-Version 行
+fn meta_version(dir: &Path) -> String {
+    let t = fs::read_to_string(dir.join("METADATA")).unwrap_or_default();
+    for l in t.lines() {
+        if let Some(v) = l.strip_prefix("Metadata-Version:") {
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// 去掉 shebang 行，返回脚本正文
+fn strip_shebang(t: &str) -> &str {
+    if t.starts_with("#!") {
+        match t.find('\n') {
+            Some(i) => &t[i + 1..],
+            None => "",
+        }
+    } else {
+        t
+    }
+}
+
+#[cfg(windows)]
+const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rip-launcher.exe"));
+/// 载荷标记
+#[cfg(windows)]
+const MARKER: &[u8] = b"\n##!RIP-LAUNCH-V1!##\n";
+
+/// 写 Windows 启动器：exe 本体 + 标记 + 每行一个参数
+#[cfg(windows)]
+fn write_launcher(dst: &Path, py: &str, args: &[String]) -> Result<()> {
+    let mut buf = Vec::with_capacity(LAUNCHER.len() + MARKER.len() + 64);
+    buf.extend_from_slice(LAUNCHER);
+    buf.extend_from_slice(MARKER);
+    buf.extend_from_slice(py.as_bytes());
+    buf.push(b'\n');
+    for a in args {
+        buf.extend_from_slice(a.as_bytes());
+        buf.push(b'\n');
+    }
+    put(dst, &buf)
+}
+
+/// 追加 .exe 后缀
+#[cfg(windows)]
+fn exe_path(p: &Path) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(".exe");
+    PathBuf::from(s)
+}
+
+/// 加可执行位
+#[cfg(unix)]
+fn make_exec(p: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut m = fs::metadata(p)?.permissions();
+    m.set_mode(0o755);
+    fs::set_permissions(p, m)?;
+    Ok(())
+}
+
+impl<'a> Installer<'a> {
+    pub fn new(info: &'a InterpInfo, tags: &'a TagSet, scheme: Scheme, opts: InstallOptions) -> Self {
+        Installer {
+            info,
+            tags,
+            scheme,
+            opts,
+        }
+    }
+
+    /// 写 .data/scripts 下的脚本，返回实际落地文件
+    fn put_script(&self, dst: &Path, raw: &[u8]) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        if dst
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            put(dst, raw)?;
+            out.push(dst.to_path_buf());
+            return Ok(out);
+        }
+        #[cfg(windows)]
+        {
+            put(dst, raw)?;
+            out.push(dst.to_path_buf());
+            let exe = exe_path(dst);
+            write_launcher(&exe, &self.info.executable, &[slash(dst)])?;
+            out.push(exe);
+        }
+        #[cfg(not(windows))]
+        {
+            let text = String::from_utf8_lossy(raw);
+            let body = format!("#!{}\n{}", self.info.executable, strip_shebang(&text));
+            put(dst, body.as_bytes())?;
+            make_exec(dst)?;
+            out.push(dst.to_path_buf());
+        }
+        Ok(out)
+    }
+
+    /// 生成 entry point 启动器，返回落地文件
+    fn entry_launcher(&self, dst: &Path, py: &str, code: &str, extra: &[String]) -> Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            let mut args = vec!["-c".to_string(), code.to_string()];
+            args.extend_from_slice(extra);
+            let exe = exe_path(dst);
+            write_launcher(&exe, py, &args)?;
+            Ok(exe)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = extra;
+            let body = format!("#!{py}\n{code}\n");
+            put(dst, body.as_bytes())?;
+            make_exec(dst)?;
+            Ok(dst.to_path_buf())
+        }
+    }
+
+    /// 最佳努力编译 .pyc，失败忽略
+    fn compile(&self, lib: &Path) {
+        let _ = std::process::Command::new(&self.info.executable)
+            .arg("-m")
+            .arg("compileall")
+            .arg("-q")
+            .arg(lib)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+
+    /// scripts 目录不在 PATH 时的警告
+    fn warn_scripts(&self, names: &[String]) {
+        if names.is_empty()
+            || self.opts.quiet
+            || self.opts.no_warn_script_location
+            || self.opts.no_warn_script_location_alt
+            || self.info.in_venv
+        {
+            return;
+        }
+        let d = &self.scheme.scripts;
+        let path = std::env::var("PATH").unwrap_or_default();
+        let target = slash(d).to_lowercase();
+        if std::env::split_paths(&path).any(|p| slash(&p).to_lowercase() == target) {
+            return;
+        }
+        for n in names {
+            eprintln!(
+                "WARNING: The script {n} is installed in '{}' which is not on PATH.",
+                d.display()
+            );
+        }
+        eprintln!(
+            "  Consider adding this directory to PATH or, if you prefer to suppress this warning, use --no-warn-script-location."
+        );
+    }
+
+    /// 安装一个 .whl 文件
+    pub fn install_wheel(
+        &self,
+        wheel: &Path,
+        requested: bool,
+        direct_url: Option<&str>,
+    ) -> Result<InstallOutcome> {
+        let fname = wheel
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut zip = zip::ZipArchive::new(File::open(wheel)?)?;
+        // 定位 dist-info
+        let mut di = String::new();
+        for i in 0..zip.len() {
+            let n = {
+                let f = zip.by_index(i)?;
+                f.name().to_string()
+            };
+            let top = n.split('/').next().unwrap_or("");
+            if top.ends_with(".dist-info") {
+                di = top.to_string();
+                break;
+            }
+        }
+        if di.is_empty() {
+            return Err(RipError::msg(format!(
+                "ERROR: {fname} is not a valid wheel: no .dist-info directory found"
+            )));
+        }
+        let wtext = read_entry(&mut zip, &format!("{di}/WHEEL")).unwrap_or_default();
+        let wm = metadata::parse_wheel_meta(&wtext);
+        // 纯 py wheel 直接接受
+        if !fname.contains("-none-any.whl")
+            && !wm.tags.iter().any(|t| self.tags.best_for(t).is_some())
+        {
+            return Err(RipError::msg(format!(
+                "ERROR: {fname} is not a supported wheel on this platform."
+            )));
+        }
+        let (nm, ver) = split_stem(di.trim_end_matches(".dist-info"));
+        let lib = if wm.root_is_purelib {
+            self.scheme.purelib.clone()
+        } else {
+            self.scheme.platlib.clone()
+        };
+        let reinstalled = lib.join(&di).exists();
+        // 先规划落地位置并校验路径
+        let mut plan: Vec<(usize, PathBuf, bool)> = Vec::new();
+        for i in 0..zip.len() {
+            let name = {
+                let f = zip.by_index(i)?;
+                if f.is_dir() {
+                    continue;
+                }
+                f.name().to_string()
+            };
+            if unsafe_rel(&name) {
+                return Err(RipError::msg(format!("ERROR: unsafe path in wheel: {name}")));
+            }
+            let cs: Vec<&str> = name
+                .split('/')
+                .filter(|c| !c.is_empty() && *c != ".")
+                .collect();
+            if cs.is_empty() {
+                continue;
+            }
+            let top = cs[0];
+            if top.ends_with(".data") {
+                if cs.len() < 3 {
+                    continue;
+                }
+                let key = cs[1];
+                let mut p = match key {
+                    "purelib" => self.scheme.purelib.clone(),
+                    "platlib" => self.scheme.platlib.clone(),
+                    "scripts" => self.scheme.scripts.clone(),
+                    "data" => self.scheme.data.clone(),
+                    "headers" => self.scheme.headers.clone(),
+                    _ => continue,
+                };
+                for c in &cs[2..] {
+                    p.push(c);
+                }
+                plan.push((i, p, key == "scripts"));
+            } else {
+                let mut p = lib.clone();
+                for c in &cs {
+                    p.push(c);
+                }
+                plan.push((i, p, false));
+            }
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        let mut scripts: Vec<PathBuf> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        if !self.opts.dry_run {
+            if self.opts.verbose > 0 && !self.opts.quiet {
+                eprintln!("  Unpacking {fname}");
+            }
+            for (i, dst, is_script) in plan {
+                let mut buf = Vec::new();
+                {
+                    let mut f = zip.by_index(i)?;
+                    f.read_to_end(&mut buf)?;
+                }
+                if is_script {
+                    let made = self.put_script(&dst, &buf)?;
+                    scripts.extend(made.iter().cloned());
+                    files.extend(made);
+                } else {
+                    put(&dst, &buf)?;
+                    files.push(dst);
+                }
+            }
+            // entry points 启动器
+            let ep = read_entry(&mut zip, &format!("{di}/entry_points.txt")).unwrap_or_default();
+            for (grp, enm, val) in metadata::parse_entry_points(&ep) {
+                let gui = match grp.as_str() {
+                    "console_scripts" => false,
+                    "gui_scripts" => true,
+                    _ => continue,
+                };
+                let (md, attr, extra) = match split_ep(&val) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                let code = format!("import sys; from {md} import {attr}; sys.exit({attr}())");
+                let py = if gui {
+                    gui_py(&self.info.executable)
+                } else {
+                    self.info.executable.clone()
+                };
+                let dst = self.scheme.scripts.join(&enm);
+                let made = self.entry_launcher(&dst, &py, &code, &extra)?;
+                names.push(
+                    made.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| enm.clone()),
+                );
+                scripts.push(made.clone());
+                files.push(made);
+            }
+            // 元数据文件
+            let didir = lib.join(&di);
+            let p = didir.join("INSTALLER");
+            put(&p, b"rip\n")?;
+            files.push(p);
+            if requested {
+                let p = didir.join("REQUESTED");
+                put(&p, b"")?;
+                files.push(p);
+            }
+            if let Some(u) = direct_url {
+                let js = if u.starts_with("file://") && !u.contains(".whl") && !u.contains(".tar.gz") {
+                    format!("{{\"url\":\"{u}\",\"dir_info\":{{\"editable\":true}}}}")
+                } else {
+                    format!("{{\"url\":\"{u}\",\"archive_info\":{{}}}}")
+                };
+                let p = didir.join("direct_url.json");
+                put(&p, js.as_bytes())?;
+                files.push(p);
+            }
+            // RECORD：site-packages 内记相对路径，其余记绝对路径
+            let mut rows: Vec<String> = Vec::with_capacity(files.len() + 1);
+            for f in &files {
+                let data = fs::read(f).unwrap_or_default();
+                let s = match f.strip_prefix(&lib) {
+                    Ok(r) => slash(r),
+                    Err(_) => slash(f),
+                };
+                rows.push(format!("{s},sha256={},{}", sha256_b64(&data), data.len()));
+            }
+            rows.push(format!("{di}/RECORD,,"));
+            let rec = didir.join("RECORD");
+            put(&rec, format!("{}\n", rows.join("\n")).as_bytes())?;
+            files.push(rec);
+            if self.opts.compile {
+                self.compile(&lib);
+            }
+            self.warn_scripts(&names);
+        }
+        Ok(InstallOutcome {
+            name: nm,
+            version: ver,
+            files,
+            scripts,
+            reinstalled,
+        })
+    }
+
+    /// 卸载已安装的发行版，返回被删除的文件
+    pub fn uninstall(&self, dist: &InstalledDist, dry_run: bool) -> Result<Vec<PathBuf>> {
+        let root = dist
+            .dist_info
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let text = fs::read_to_string(dist.dist_info.join("RECORD")).unwrap_or_default();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut rd = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(text.as_bytes());
+        for rec in rd.records().flatten() {
+            let f = match rec.get(0) {
+                Some(f) => f.trim(),
+                None => continue,
+            };
+            if f.is_empty() || f.contains("..") {
+                continue;
+            }
+            let p = Path::new(f);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                root.join(p)
+            };
+            if abs == root {
+                continue;
+            }
+            paths.push(abs);
+        }
+        let mut del: Vec<PathBuf> = Vec::new();
+        for p in &paths {
+            if !p.exists() {
+                continue;
+            }
+            del.push(p.clone());
+            if !dry_run {
+                let _ = fs::remove_file(p);
+            }
+        }
+        if !dry_run {
+            // 自底向上清空目录，不越过 scheme 根
+            let roots = [
+                &self.scheme.purelib,
+                &self.scheme.platlib,
+                &self.scheme.scripts,
+                &self.scheme.data,
+            ];
+            let mut dirs: Vec<PathBuf> = del
+                .iter()
+                .filter_map(|p| p.parent().map(|d| d.to_path_buf()))
+                .collect();
+            dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+            dirs.dedup();
+            for d in dirs {
+                if roots.iter().any(|r| *r == &d) {
+                    continue;
+                }
+                let _ = fs::remove_dir(&d);
+            }
+            let _ = fs::remove_dir_all(&dist.dist_info);
+        }
+        Ok(del)
+    }
+}
+
+/// freeze 选项
+#[derive(Debug, Clone, Default)]
+pub struct FreezeOptions {
+    pub all: bool,
+    pub exclude_editable: bool,
+    pub local_only: bool,
+    pub skip: Vec<String>,
+}
+
+/// freeze 行：按 canonical name 排序，editable 写 -e
+pub fn freeze_lines(dists: &[InstalledDist], opts: &FreezeOptions) -> Vec<String> {
+    let skip: HashSet<String> = opts
+        .skip
+        .iter()
+        .map(|s| metadata::canonicalize_name(s))
+        .collect();
+    let mut v: Vec<&InstalledDist> = dists
+        .iter()
+        .filter(|d| {
+            !skip.contains(&metadata::canonicalize_name(&d.display_name))
+                && !skip.contains(&metadata::canonicalize_name(&d.name))
+        })
+        .collect();
+    v.sort_by_key(|d| metadata::canonicalize_name(&d.display_name));
+    let mut out = Vec::with_capacity(v.len());
+    for d in v {
+        if opts.exclude_editable && d.editable {
+            continue;
+        }
+        if opts.local_only && !d.editable {
+            continue;
+        }
+        if d.editable {
+            let u = d
+                .direct_url
+                .as_ref()
+                .map(|x| x.url.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| ".".to_string());
+            out.push(format!("-e {u}"));
+        } else {
+            out.push(format!("{}=={}", d.display_name, d.version));
+        }
+    }
+    out
+}
+
+/// 返回 broken 依赖描述行（空 = 没问题）
+pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
+    let mut idx: HashMap<String, &InstalledDist> = HashMap::with_capacity(dists.len());
+    for d in dists {
+        idx.insert(metadata::canonicalize_name(&d.display_name), d);
+    }
+    let mut out = Vec::new();
+    for d in dists {
+        let me = metadata::canonicalize_name(&d.display_name);
+        for r in &d.metadata.requires_dist {
+            let req = match Requirement::parse(r) {
+                Ok(x) => x,
+                Err(_) => continue,
+            };
+            // marker 求值需要解释器信息，这里一律跳过
+            if req.marker.is_some() {
+                continue;
+            }
+            let dep = metadata::canonicalize_name(&req.name);
+            if dep == me {
+                continue;
+            }
+            match idx.get(&dep) {
+                None => out.push(format!(
+                    "{} {} requires {}, which is not installed.",
+                    d.display_name, d.version, req.name
+                )),
+                Some(have) => {
+                    if req.specifier.is_empty() {
+                        continue;
+                    }
+                    let v = match Version::parse(&have.version) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    if !req.specifier.contains(&v) {
+                        out.push(format!(
+                            "{} {} has requirement {}{}, but you have {} {}.",
+                            d.display_name, d.version, req.name, req.specifier, have.display_name, have.version
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `rip show` 的正文
+pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
+    let m = &d.metadata;
+    let loc = d
+        .dist_info
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let mut s = String::new();
+    s.push_str(&format!("Name: {}\n", d.display_name));
+    s.push_str(&format!("Version: {}\n", d.version));
+    s.push_str(&format!(
+        "Summary: {}\n",
+        m.summary.clone().unwrap_or_default()
+    ));
+    s.push_str(&format!(
+        "Home-page: {}\n",
+        m.home_page.clone().unwrap_or_default()
+    ));
+    s.push_str(&format!("Author: {}\n", m.author.clone().unwrap_or_default()));
+    s.push_str(&format!(
+        "Author-email: {}\n",
+        m.author_email.clone().unwrap_or_default()
+    ));
+    s.push_str(&format!("License: {}\n", m.license.clone().unwrap_or_default()));
+    s.push_str(&format!("Location: {}\n", loc.display()));
+    let mut reqs: Vec<String> = m.requires_dist.iter().filter_map(|r| req_name(r)).collect();
+    reqs.sort();
+    reqs.dedup();
+    s.push_str(&format!("Requires: {}\n", reqs.join(", ")));
+    // Required-by：现场查一次该目录下的已装包
+    let all = metadata::list_installed(std::slice::from_ref(&loc)).unwrap_or_default();
+    let me = metadata::canonicalize_name(&d.display_name);
+    let mut rb: Vec<String> = Vec::new();
+    for o in &all {
+        if metadata::canonicalize_name(&o.display_name) == me {
+            continue;
+        }
+        if o.metadata
+            .requires_dist
+            .iter()
+            .any(|r| req_name(r).map(|n| metadata::canonicalize_name(&n) == me).unwrap_or(false))
+        {
+            rb.push(o.display_name.clone());
+        }
+    }
+    rb.sort();
+    rb.dedup();
+    s.push_str(&format!("Required-by: {}\n", rb.join(", ")));
+    if verbose {
+        s.push_str(&format!("Metadata-Version: {}\n", meta_version(&d.dist_info)));
+        for c in &m.classifiers {
+            s.push_str(&format!("Classifier: {c}\n"));
+        }
+        for (k, v) in &m.project_urls {
+            s.push_str(&format!("Project-URL: {k}, {v}\n"));
+        }
+    }
+    if files {
+        s.push('\n');
+        s.push_str("Files:\n");
+        for f in metadata::installed_files(d).unwrap_or_default() {
+            s.push_str(&format!("    {f}\n"));
+        }
+    }
+    s
+}
+
+/// 等宽表格（自动列宽，两空格分隔，左对齐）
+pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
+    let n = headers.len();
+    let mut w: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            if i < n {
+                let l = c.chars().count();
+                if l > w[i] {
+                    w[i] = l;
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    let blank = String::new();
+    let line = |cells: Vec<&String>| -> String {
+        let mut s = String::new();
+        for i in 0..n {
+            if i > 0 {
+                s.push_str("  ");
+            }
+            let c = cells.get(i).copied().unwrap_or(&blank);
+            s.push_str(c);
+            if i + 1 < n {
+                for _ in c.chars().count()..w[i] {
+                    s.push(' ');
+                }
+            }
+        }
+        s
+    };
+    out.push_str(&line(headers.iter().collect()));
+    out.push('\n');
+    for r in rows {
+        out.push_str(&line(r.iter().collect()));
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    /// 本机 python 的解释器信息；取不到就跳过依赖它的用例
+    fn info() -> Option<InterpInfo> {
+        crate::core::pyenv::probe("python").ok()
+    }
+
+    /// 造一个 InstalledDist（不落盘）
+    fn dist(name: &str, ver: &str, reqs: &[&str]) -> InstalledDist {
+        let mut t = format!("Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n");
+        for r in reqs {
+            t.push_str(&format!("Requires-Dist: {r}\n"));
+        }
+        InstalledDist {
+            name: metadata::canonicalize_name(name),
+            display_name: name.to_string(),
+            version: ver.to_string(),
+            dist_info: PathBuf::from("lib").join(format!("{name}-{ver}.dist-info")),
+            metadata: metadata::parse_metadata(&t),
+            direct_url: None,
+            editable: false,
+            requested: true,
+            installer: Some("rip".into()),
+        }
+    }
+
+    /// 最小 wheel：demo 包 + console_scripts + .data/scripts
+    fn demo_wheel(dir: &Path, fname: &str, tag: &str) -> PathBuf {
+        let p = dir.join(fname);
+        let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+        let items: Vec<(String, String)> = vec![
+            (
+                "demo/__init__.py".into(),
+                "def main():\n    return 0\n".into(),
+            ),
+            (
+                "demo-1.0.dist-info/METADATA".into(),
+                "Metadata-Version: 2.1\nName: demo\nVersion: 1.0\nSummary: demo pkg\n".into(),
+            ),
+            (
+                "demo-1.0.dist-info/WHEEL".into(),
+                format!("Wheel-Version: 1.0\nGenerator: rip-test\nRoot-Is-Purelib: true\nTag: {tag}\n"),
+            ),
+            (
+                "demo-1.0.dist-info/entry_points.txt".into(),
+                "[console_scripts]\ndemo = demo:main\n".into(),
+            ),
+            (
+                "demo-1.0.data/scripts/demo-tool.py".into(),
+                "#!/usr/bin/env python\nprint('hi')\n".into(),
+            ),
+        ];
+        for (n, c) in items {
+            z.start_file(n, SimpleFileOptions::default()).unwrap();
+            z.write_all(c.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        p
+    }
+
+    #[test]
+    fn table_pads() {
+        let h = vec!["Name".to_string(), "Version".to_string()];
+        let rows = vec![
+            vec!["requests".to_string(), "2.31.0".to_string()],
+            vec!["包".to_string(), "1.0".to_string()],
+        ];
+        let t = format_table(&h, &rows);
+        assert_eq!(t, "Name      Version\nrequests  2.31.0\n包         1.0\n");
+    }
+
+    #[test]
+    fn scheme_target_and_user() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let s = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
+        assert_eq!(s.purelib, tmp.path());
+        assert_eq!(s.platlib, tmp.path());
+        assert_eq!(s.data, tmp.path());
+        let sub = if cfg!(windows) { "Scripts" } else { "bin" };
+        assert_eq!(s.scripts, tmp.path().join(sub));
+        let p = installed_paths(&inf, Some(tmp.path()), false).unwrap();
+        assert_eq!(p, vec![tmp.path().to_path_buf()]);
+
+        let u = scheme_for(&inf, None, true, None).unwrap();
+        assert!(u.purelib.ends_with("site-packages"));
+        let mm = format!("{}{}", inf.major, inf.minor);
+        let xy = format!("{}.{}", inf.major, inf.minor);
+        let up = slash(&u.purelib);
+        assert!(up.contains(&format!("Python{mm}")) || up.contains(&format!("python{xy}")));
+
+        let pre = scheme_for(&inf, None, false, Some(tmp.path())).unwrap();
+        assert!(pre.scripts.ends_with(sub));
+    }
+
+    #[test]
+    fn wheel_install_then_uninstall() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let whl = demo_wheel(tmp.path(), "demo-1.0-py3-none-any.whl", "py3-none-any");
+        let tags = TagSet::for_interp(&inf);
+        let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
+        let opts = InstallOptions {
+            compile: false,
+            no_warn_script_location: true,
+            ..Default::default()
+        };
+        let it = Installer::new(&inf, &tags, sc.clone(), opts);
+        let out = it.install_wheel(&whl, true, None).unwrap();
+        assert_eq!(out.name, "demo");
+        assert_eq!(out.version, "1.0");
+        assert!(!out.reinstalled);
+        assert!(sc.purelib.join("demo").join("__init__.py").exists());
+        let didir = sc.purelib.join("demo-1.0.dist-info");
+        let rec = fs::read_to_string(didir.join("RECORD")).unwrap();
+        assert!(rec.contains("demo/__init__.py,sha256="));
+        assert!(rec.contains("demo-1.0.dist-info/RECORD,,\n"));
+        assert_eq!(fs::read_to_string(didir.join("INSTALLER")).unwrap(), "rip\n");
+        assert!(didir.join("REQUESTED").exists());
+        if cfg!(windows) {
+            assert!(sc.scripts.join("demo.exe").exists());
+            assert!(sc.scripts.join("demo-tool.py").exists());
+            assert!(sc.scripts.join("demo-tool.py.exe").exists());
+        } else {
+            assert!(sc.scripts.join("demo").exists());
+            assert!(sc.scripts.join("demo-tool.py").exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let m = fs::metadata(sc.scripts.join("demo")).unwrap().permissions().mode();
+                assert_ne!(m & 0o111, 0);
+            }
+        }
+
+        let d = metadata::list_installed(std::slice::from_ref(&sc.purelib))
+            .unwrap()
+            .into_iter()
+            .find(|d| d.name == "demo")
+            .expect("demo not installed");
+        let del = it.uninstall(&d, false).unwrap();
+        assert!(del.iter().any(|p| p.ends_with("__init__.py")));
+        assert!(!sc.purelib.join("demo").exists());
+        assert!(!didir.exists());
+    }
+
+    #[test]
+    fn wheel_rejects_unsafe_path() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("bad-1.0-py3-none-any.whl");
+        let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
+        let items = [
+            ("bad-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
+            ("../evil.py", "print(1)\n"),
+        ];
+        for (n, c) in items {
+            z.start_file(n, SimpleFileOptions::default()).unwrap();
+            z.write_all(c.as_bytes()).unwrap();
+        }
+        z.finish().unwrap();
+        let tags = TagSet::for_interp(&inf);
+        let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
+        let it = Installer::new(&inf, &tags, sc, InstallOptions::default());
+        let e = it.install_wheel(&p, false, None).unwrap_err();
+        assert!(e.to_string().contains("unsafe path in wheel"));
+    }
+
+    #[test]
+    fn wheel_rejects_other_platform() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let whl = demo_wheel(tmp.path(), "demo-1.0-cp27-cp27m-manylinux1_x86_64.whl", "cp27-cp27m-manylinux1_x86_64");
+        let tags = TagSet::for_interp(&inf);
+        let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
+        let it = Installer::new(&inf, &tags, sc, InstallOptions::default());
+        let e = it.install_wheel(&whl, false, None).unwrap_err();
+        assert!(e.to_string().contains("is not a supported wheel on this platform"));
+    }
+
+    #[test]
+    fn dry_run_writes_nothing() {
+        let Some(inf) = info() else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let whl = demo_wheel(tmp.path(), "demo-1.0-py3-none-any.whl", "py3-none-any");
+        let tags = TagSet::for_interp(&inf);
+        let tgt = tmp.path().join("tgt");
+        let sc = scheme_for(&inf, Some(tgt.as_path()), false, None).unwrap();
+        let it = Installer::new(
+            &inf,
+            &tags,
+            sc.clone(),
+            InstallOptions {
+                dry_run: true,
+                compile: false,
+                ..Default::default()
+            },
+        );
+        let out = it.install_wheel(&whl, true, None).unwrap();
+        assert_eq!(out.name, "demo");
+        assert!(out.files.is_empty());
+        assert!(!sc.purelib.exists());
+    }
+
+    #[test]
+    fn freeze_sorts_and_marks_editable() {
+        let dists = vec![
+            dist("Flask", "2.0.0", &[]),
+            dist("attrs", "21.2.0", &[]),
+            dist("Django", "3.2", &[]),
+        ];
+        let l = freeze_lines(&dists, &FreezeOptions::default());
+        assert_eq!(l, vec!["attrs==21.2.0", "Django==3.2", "Flask==2.0.0"]);
+        let l = freeze_lines(
+            &dists,
+            &FreezeOptions {
+                skip: vec!["FLASK".into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(l, vec!["attrs==21.2.0", "Django==3.2"]);
+        let only = freeze_lines(
+            &dists,
+            &FreezeOptions {
+                local_only: true,
+                ..Default::default()
+            },
+        );
+        assert!(only.is_empty());
+
+        // editable 从 direct_url.json 现读
+        let tmp = tempfile::tempdir().unwrap();
+        let di = tmp.path().join("edit-1.0.dist-info");
+        fs::create_dir_all(&di).unwrap();
+        fs::write(di.join("METADATA"), "Metadata-Version: 2.1\nName: edit\nVersion: 1.0\n").unwrap();
+        fs::write(
+            di.join("direct_url.json"),
+            "{\"url\":\"file:///proj\",\"dir_info\":{\"editable\":true}}",
+        )
+        .unwrap();
+        let ed = metadata::list_installed(std::slice::from_ref(&tmp.path().to_path_buf())).unwrap();
+        assert_eq!(ed.len(), 1);
+        assert!(ed[0].editable);
+        let l = freeze_lines(&ed, &FreezeOptions::default());
+        assert_eq!(l, vec!["-e file:///proj"]);
+        let l = freeze_lines(
+            &ed,
+            &FreezeOptions {
+                exclude_editable: true,
+                ..Default::default()
+            },
+        );
+        assert!(l.is_empty());
+    }
+
+    #[test]
+    fn check_reports_missing_and_version() {
+        let dists = vec![
+            dist("alpha", "1.0", &["beta>=2", "gamma", "delta; python_version<'3'"]),
+            dist("beta", "1.0", &[]),
+        ];
+        let out = check_requirements(&dists);
+        assert_eq!(
+            out,
+            vec![
+                "alpha 1.0 has requirement beta>=2, but you have beta 1.0.",
+                "alpha 1.0 requires gamma, which is not installed.",
+            ]
+        );
+        let dists = vec![dist("alpha", "1.0", &["beta>=2"]), dist("beta", "2.5", &[])];
+        assert!(check_requirements(&dists).is_empty());
+    }
+
+    #[test]
+    fn show_has_fields() {
+        let d = dist("demo", "1.0", &["other[extra]>=1"]);
+        let s = show_dist(&d, false, false);
+        assert!(s.starts_with("Name: demo\nVersion: 1.0\n"));
+        assert!(s.contains("Requires: other\n"));
+        assert!(s.contains("Required-by: \n"));
+        assert!(s.ends_with("Required-by: \n"));
+    }
+}
