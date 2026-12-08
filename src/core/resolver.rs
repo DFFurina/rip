@@ -12,7 +12,7 @@ use std::path::PathBuf;
 const MAX_VISITS: usize = 80_000;
 const MAX_VERSIONS: usize = 40;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ResolveOptions {
     pub upgrade: bool,
     pub pre: bool,
@@ -22,20 +22,6 @@ pub struct ResolveOptions {
     pub only_binary: Vec<String>,
     pub no_binary: Vec<String>,
     pub quiet: bool,
-}
-
-impl Default for ResolveOptions {
-    fn default() -> Self {
-        ResolveOptions {
-            upgrade: false,
-            pre: false,
-            no_deps: false,
-            ignore_installed: false,
-            only_binary: Vec::new(),
-            no_binary: Vec::new(),
-            quiet: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

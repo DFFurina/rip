@@ -188,13 +188,9 @@ impl Config {
     pub fn list(&self) -> Vec<(String, String, String)> {
         let mut m: HashMap<String, (String, String)> = HashMap::new();
         for (k, v, s) in &self.entries {
-            let scope = s.map(|x| x.as_str().to_string()).unwrap_or_else(|| {
-                if k.starts_with("global.") {
-                    "env".into()
-                } else {
-                    "env".into()
-                }
-            });
+            let scope = s
+                .map(|x| x.as_str().to_string())
+                .unwrap_or_else(|| "env".into());
             m.insert(k.clone(), (v.clone(), scope));
         }
         let mut v: Vec<(String, String, String)> =

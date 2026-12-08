@@ -4,21 +4,11 @@ use crate::core::pyenv::InterpInfo;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BuildOpts {
     pub no_isolation: bool,
     pub quiet: bool,
     pub extra_requires: Vec<String>,
-}
-
-impl Default for BuildOpts {
-    fn default() -> Self {
-        BuildOpts {
-            no_isolation: false,
-            quiet: false,
-            extra_requires: Vec::new(),
-        }
-    }
 }
 
 pub fn build_wheel(
@@ -385,7 +375,7 @@ fn split_list(inner: &str) -> Vec<String> {
 }
 
 fn str_after(text: &str, key: &str) -> Option<String> {
-    let idx = text.find(&format!("{key}"))?;
+    let idx = text.find(key)?;
     let rest = &text[idx + key.len()..];
     let eq = rest.find('=')?;
     let v = rest[eq + 1..].lines().next()?.trim();

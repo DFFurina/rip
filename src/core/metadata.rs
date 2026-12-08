@@ -175,10 +175,8 @@ pub fn parse_metadata(text: &str) -> CoreMetadata {
                     }
                 }
             }
-            "entry-points" => {
-                if m.entry_points_raw.is_none() && !v.trim().is_empty() {
-                    m.entry_points_raw = Some(v.clone());
-                }
+            "entry-points" if m.entry_points_raw.is_none() && !v.trim().is_empty() => {
+                m.entry_points_raw = Some(v.clone());
             }
             _ => {}
         }

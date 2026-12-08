@@ -2,6 +2,13 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.1.3] - 2026-12-08
+
+### Changed
+
+- 代码格式统一为 rustfmt，`cargo clippy --release -- -D warnings` 清零；无行为变化。
+- CI：wheel 在 Windows 构建，再由 Linux job 发布到 PyPI（`pypa/gh-action-pypi-publish` 仅支持 Linux 运行），并开启 `skip-existing` 让同版本重跑不再整体失败。
+- `cargo fmt --check` 与 clippy 现在是 CI 门禁，Release 流程四段（三平台二进制 + wheel 构建 + PyPI 发布 + GitHub Release）全绿。
 ## [0.1.2] - 2026-12-08
 
 ### Fixed
@@ -48,3 +55,4 @@
 [0.1.0]: https://github.com/DFFurina/rip/releases/tag/v0.1.0
 [0.1.1]: https://github.com/DFFurina/rip/releases/tag/v0.1.1
 [0.1.2]: https://github.com/DFFurina/rip/releases/tag/v0.1.2
+[0.1.3]: https://github.com/DFFurina/rip/releases/tag/v0.1.3

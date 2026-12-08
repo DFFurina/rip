@@ -97,6 +97,16 @@ pub enum LocalPart {
     Str(String),
 }
 
+/// cmp_key 的排序键：epoch / release / pre / post / dev / local
+type CmpKey = (
+    u64,
+    Vec<u64>,
+    K<(Pre, u64)>,
+    K<u64>,
+    K<u64>,
+    K<Vec<(K<u64>, String)>>,
+);
+
 impl Version {
     pub fn parse(s: &str) -> Result<Version> {
         let s = s.trim();
@@ -191,16 +201,7 @@ impl Version {
         }
     }
 
-    fn cmp_key(
-        &self,
-    ) -> (
-        u64,
-        Vec<u64>,
-        K<(Pre, u64)>,
-        K<u64>,
-        K<u64>,
-        K<Vec<(K<u64>, String)>>,
-    ) {
+    fn cmp_key(&self) -> CmpKey {
         let mut rel = self.release.clone();
         while rel.len() > 1 && *rel.last().unwrap() == 0 {
             rel.pop();
@@ -468,10 +469,11 @@ impl Specifier {
                 if !(prospect.public() < self.version) {
                     return false;
                 }
-                if !self.version.is_prerelease() && prospect.is_prerelease() {
-                    if prospect.base_version() == self.version.base_version() {
-                        return false;
-                    }
+                if !self.version.is_prerelease()
+                    && prospect.is_prerelease()
+                    && prospect.base_version() == self.version.base_version()
+                {
+                    return false;
                 }
                 true
             }
@@ -480,10 +482,11 @@ impl Specifier {
                 if !(p > self.version) {
                     return false;
                 }
-                if !self.version.is_postrelease() && prospect.is_postrelease() {
-                    if prospect.base_version() == self.version.base_version() {
-                        return false;
-                    }
+                if !self.version.is_postrelease()
+                    && prospect.is_postrelease()
+                    && prospect.base_version() == self.version.base_version()
+                {
+                    return false;
                 }
                 if prospect.local.is_some()
                     && prospect.base_version() == self.version.base_version()

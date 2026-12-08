@@ -923,15 +923,17 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
     note(&e.o, &wrap_names("Installing collected packages: ", &names));
 
     let sch = scheme_for(&e.info, tgt.as_deref(), a.user, prefix.as_deref())?;
-    let mut io = InstallOptions::default();
-    io.upgrade = a.upgrade;
-    io.force_reinstall = a.force_reinstall;
-    io.ignore_installed = a.ignore_installed;
-    io.compile = !a.no_compile;
-    io.quiet = e.o.quiet;
-    io.verbose = e.o.verbose;
-    io.no_warn_script_location = a.no_warn_script_location;
-    io.no_warn_script_location_alt = a.no_warn_script_location;
+    let io = InstallOptions {
+        upgrade: a.upgrade,
+        force_reinstall: a.force_reinstall,
+        ignore_installed: a.ignore_installed,
+        compile: !a.no_compile,
+        quiet: e.o.quiet,
+        verbose: e.o.verbose,
+        no_warn_script_location: a.no_warn_script_location,
+        no_warn_script_location_alt: a.no_warn_script_location,
+        ..Default::default()
+    };
     let ins = Installer::new(&e.info, &e.tags, sch, io);
 
     let mut done: Vec<String> = Vec::new();
@@ -1247,12 +1249,14 @@ fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
             "You must give at least one requirement to uninstall (see \"rip help uninstall\")",
         ));
     }
-    let mut io = InstallOptions::default();
-    io.dry_run = a.dry_run;
-    io.quiet = e.o.quiet;
-    io.verbose = e.o.verbose;
-    io.no_warn_script_location = a.no_warn_script_location;
-    io.no_warn_script_location_alt = a.no_warn_script_location;
+    let io = InstallOptions {
+        dry_run: a.dry_run,
+        quiet: e.o.quiet,
+        verbose: e.o.verbose,
+        no_warn_script_location: a.no_warn_script_location,
+        no_warn_script_location_alt: a.no_warn_script_location,
+        ..Default::default()
+    };
     let sch = scheme_for(&e.info, None, false, None)?;
     let ins = Installer::new(&e.info, &e.tags, sch, io);
 

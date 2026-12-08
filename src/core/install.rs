@@ -229,7 +229,7 @@ pub struct Installer<'a> {
 /// urlsafe base64 无 padding
 fn b64u(d: &[u8]) -> String {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut s = String::with_capacity((d.len() + 2) / 3 * 4);
+    let mut s = String::with_capacity(d.len().div_ceil(3) * 4);
     for c in d.chunks(3) {
         let b1 = *c.get(1).unwrap_or(&0) as u32;
         let b2 = *c.get(2).unwrap_or(&0) as u32;
@@ -823,7 +823,7 @@ impl<'a> Installer<'a> {
             dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
             dirs.dedup();
             for d in dirs {
-                if roots.iter().any(|r| *r == &d) {
+                if roots.contains(&&d) {
                     continue;
                 }
                 let _ = fs::remove_dir(&d);
@@ -1045,14 +1045,14 @@ pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
     let blank = String::new();
     let line = |cells: Vec<&String>| -> String {
         let mut s = String::new();
-        for i in 0..n {
+        for (i, wi) in w.iter().enumerate() {
             if i > 0 {
                 s.push(' ');
             }
             let c = cells.get(i).copied().unwrap_or(&blank);
             s.push_str(c);
             if i + 1 < n {
-                for _ in c.chars().count()..w[i] {
+                for _ in c.chars().count()..*wi {
                     s.push(' ');
                 }
             }
@@ -1063,11 +1063,11 @@ pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
     out.push('\n');
     // 分隔线：每列按列宽补 '-'
     let mut d = String::new();
-    for i in 0..n {
+    for (i, wi) in w.iter().enumerate() {
         if i > 0 {
             d.push(' ');
         }
-        for _ in 0..w[i] {
+        for _ in 0..*wi {
             d.push('-');
         }
     }

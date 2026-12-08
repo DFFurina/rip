@@ -276,9 +276,11 @@ impl Requirement {
         }
         Ok(rq)
     }
+}
 
-    /// 规范化后的 PEP 508 文本
-    pub fn to_string(&self) -> String {
+/// 规范化后的 PEP 508 文本
+impl fmt::Display for Requirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = String::new();
         if !self.name.is_empty() || self.url.is_none() {
             let nm = if self.name.is_empty() {
@@ -310,13 +312,7 @@ impl Requirement {
             s.push_str(" ; ");
             s.push_str(&m.to_string());
         }
-        s
-    }
-}
-
-impl fmt::Display for Requirement {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&Requirement::to_string(self))
+        f.write_str(&s)
     }
 }
 
@@ -384,10 +380,6 @@ impl Marker {
             Marker::Not(a) => !a.evaluate(env),
             Marker::Cmp { lhs, op, rhs } => eval_cmp(lhs, op, rhs, env),
         }
-    }
-
-    pub fn to_string(&self) -> String {
-        fmt_m(self, 0)
     }
 }
 

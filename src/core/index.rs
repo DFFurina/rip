@@ -692,7 +692,7 @@ fn unescape_html(s: &str) -> String {
 
 fn push_uniq(out: &mut Vec<FileLink>, seen: &mut Vec<String>, ls: Vec<FileLink>) {
     for l in ls {
-        if seen.iter().any(|u| *u == l.url) {
+        if seen.contains(&l.url) {
             continue;
         }
         seen.push(l.url.clone());
@@ -738,9 +738,7 @@ fn nv_of(filename: &str) -> Option<String> {
         let v = it.next()?;
         return Some(format!("{n}-{v}"));
     }
-    let mut it = stem.splitn(2, '-');
-    let n = it.next()?;
-    let v = it.next()?;
+    let (n, v) = stem.split_once('-')?;
     Some(format!("{n}-{v}"))
 }
 
