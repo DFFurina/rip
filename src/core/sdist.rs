@@ -45,21 +45,110 @@ pub fn build_wheel_ex(
     std::fs::create_dir_all(&src)?;
     unpack_archive(sdist, &src, &info.executable)?;
     let root = find_source_root(&src)?;
+    let whl = build_hooks(
+        sdist,
+        &root,
+        info,
+        out_dir,
+        opts,
+        "get_requires_for_build_wheel",
+        "build_wheel",
+    )?;
+    drop(tmp);
+    if !opts.quiet {
+        let n = whl
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        eprintln!("  Built wheel: {n}");
+    }
+    Ok(whl)
+}
+
+/// 把项目目录构建成可编辑 wheel（PEP 660 build_editable），返回 wheel 路径。
+/// 后端没有该钩子时返回 Err（用 no_editable 判定），由调用方决定回退
+pub fn build_editable_ex(
+    dir: &Path,
+    info: &InterpInfo,
+    out_dir: &Path,
+    opts: &BuildOpts,
+) -> Result<PathBuf> {
+    let r = build_hooks(
+        dir,
+        dir,
+        info,
+        out_dir,
+        opts,
+        "get_requires_for_build_editable",
+        "build_editable",
+    );
+    match r {
+        Ok(whl) => {
+            if !opts.quiet {
+                let n = whl
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                eprintln!("  Built editable wheel: {n}");
+            }
+            Ok(whl)
+        }
+        Err(e) => {
+            if no_hook(&e) {
+                return Err(RipError::Msg(format!(
+                    "ERROR: build backend {} does not support build_editable",
+                    read_build_system(dir).backend
+                )));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// 后端没有 PEP 660 可编辑钩子（调用方据此回退普通 wheel）
+pub fn no_editable(err: &RipError) -> bool {
+    match err {
+        RipError::Msg(m) => m.contains("does not support build_editable"),
+        _ => false,
+    }
+}
+
+fn no_hook(err: &RipError) -> bool {
+    match err {
+        RipError::Msg(m) => m.contains("RIPNOHOOK:"),
+        _ => false,
+    }
+}
+
+/// 跑 PEP 517 钩子构建 wheel：greq 取追加依赖、gbuild 出 wheel；what 只用于报错
+fn build_hooks(
+    what: &Path,
+    root: &Path,
+    info: &InterpInfo,
+    out_dir: &Path,
+    opts: &BuildOpts,
+    greq: &str,
+    gbuild: &str,
+) -> Result<PathBuf> {
     std::fs::create_dir_all(out_dir)?;
     let out_abs = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
 
-    let bs = read_build_system(&root);
+    let bs = read_build_system(root);
     // 隔离构建环境；no_isolation 时直接用当前解释器。TempDir 必须活到构建结束，否则目录被泄漏
     let mut benv: Option<tempfile::TempDir> = None;
     let py = if opts.no_isolation {
         info.executable.clone()
     } else {
-        let (p, d) = make_build_env(&root, &bs, info, opts)?;
+        let (p, d) = make_build_env(root, &bs, info, opts)?;
         benv = Some(d);
         p
     };
 
-    let driver = tmp.path().join("_rip_build.py");
+    let drv = tempfile::Builder::new()
+        .prefix("rip-drv-")
+        .tempdir()
+        .map_err(RipError::Io)?;
+    let driver = drv.path().join("_rip_build.py");
     std::fs::write(&driver, DRIVER)?;
 
     let mut envs: Vec<(String, String)> = vec![
@@ -82,7 +171,7 @@ pub fn build_wheel_ex(
 
     // 2) 再问后端还需要什么
     let mut deps: Vec<String> = Vec::new();
-    if let Ok(extra) = run_driver(&py, &driver, &root, "get_requires_for_build_wheel", &envs) {
+    if let Ok(extra) = run_driver(&py, &driver, root, greq, &envs) {
         if let Some(idx) = extra.find("RIPWHEEL:") {
             let line = extra[idx + 9..].lines().next().unwrap_or("");
             if let Ok(v) = serde_json::from_str::<Vec<String>>(line.trim()) {
@@ -100,11 +189,11 @@ pub fn build_wheel_ex(
     }
 
     // 3) 构建
-    let out = run_driver(&py, &driver, &root, "build_wheel", &envs)?;
+    let out = run_driver(&py, &driver, root, gbuild, &envs)?;
     let idx = out.find("RIPWHEEL:").ok_or_else(|| {
         RipError::Msg(format!(
             "ERROR: build backend produced no wheel for {}\n{}",
-            sdist.display(),
+            what.display(),
             tail(&out, 12)
         ))
     })?;
@@ -122,10 +211,7 @@ pub fn build_wheel_ex(
         )));
     }
     drop(benv);
-    drop(tmp);
-    if !opts.quiet {
-        eprintln!("  Built wheel: {name}");
-    }
+    drop(drv);
     Ok(whl)
 }
 
@@ -465,7 +551,11 @@ target = m
 if obj:
     for part in obj.split('.'):
         target = getattr(target, part)
-fn = getattr(target, hook)
+try:
+    fn = getattr(target, hook)
+except AttributeError:
+    sys.stderr.write('RIPNOHOOK:' + hook + '\n')
+    sys.exit(3)
 if hook == 'get_requires_for_build_wheel':
     try:
         reqs = fn()

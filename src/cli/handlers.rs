@@ -20,6 +20,7 @@ use crate::core::pep508::{self, MarkerEnv, Requirement};
 use crate::core::pyenv::{self, InterpInfo};
 use crate::core::resolver::{self, ResolveOptions, ResolvedDist, Resolver};
 use crate::core::sdist::{self, BuildOpts};
+use crate::core::vcs::{self, GitRef};
 use clap::CommandFactory;
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -504,12 +505,16 @@ fn sha256_of(p: &Path) -> Option<String> {
     Some(hex::encode(Sha256::digest(&data)))
 }
 
-/// 本地输入：wheel / sdist / 项目目录 / URL wheel
+/// 本地输入：wheel / sdist / 项目目录 / URL wheel / -e 目录 / git 依赖
 enum Local {
     Wheel(PathBuf),
     WheelUrl(FileLink),
     Sdist(PathBuf),
     Dir(PathBuf),
+    /// -e 本地目录：走 PEP 660 build_editable
+    Edit(PathBuf),
+    /// git 依赖；bool = -e
+    Git(GitRef, bool),
 }
 
 fn classify(p: &str) -> Option<Local> {
@@ -557,6 +562,64 @@ fn classify(p: &str) -> Option<Local> {
     } else {
         None
     }
+}
+
+/// `git+...` 或 `name @ git+...` 形式的依赖；name 仅用于 #egg 缺失时兜底
+fn vcs_spec(p: &str) -> Option<(GitRef, Option<String>)> {
+    let t = p.trim();
+    if let Some(g) = vcs::parse_git(t) {
+        return Some((g, None));
+    }
+    let (n, u) = t.split_once('@')?;
+    let g = vcs::parse_git(u.trim())?;
+    let n = n.trim().split('[').next().unwrap_or("").trim().to_string();
+    Some((g, Some(n)))
+}
+
+/// 补上 #egg 缺失时的名字
+fn egg_or(mut g: GitRef, nm: Option<String>) -> GitRef {
+    if g.egg.is_none() {
+        g.egg = nm.filter(|s| !s.is_empty());
+    }
+    g
+}
+
+/// `-e` 目标：VCS URL 或本地项目目录
+fn add_edit(p: &str, locs: &mut Vec<Local>) -> Result<()> {
+    let t = p.trim();
+    if let Some((g, nm)) = vcs_spec(t) {
+        locs.push(Local::Git(egg_or(g, nm), true));
+        return Ok(());
+    }
+    if let Some(Local::Dir(d)) = classify(t) {
+        locs.push(Local::Edit(d));
+        return Ok(());
+    }
+    Err(RipError::msg(format!(
+        "ERROR: {t} is not a valid editable requirement. It should either be a path to a local project or a VCS URL (beginning with git+http, git+https, git+ssh, git+git, git+file)."
+    )))
+}
+
+/// git 源的可编辑克隆目录名：egg 优先，否则 URL 末段
+fn vcs_slug(g: &GitRef) -> String {
+    if let Some(e) = &g.egg {
+        let n = metadata::canonicalize_name(e);
+        if !n.is_empty() {
+            return n;
+        }
+    }
+    let seg = g.url.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let n = metadata::canonicalize_name(seg.trim_end_matches(".git"));
+    if n.is_empty() {
+        "src".to_string()
+    } else {
+        n
+    }
+}
+
+/// 可编辑的 git 源克隆落点：缓存 src/ 下，装完仍指向真实源码（pip 放 venv/src）
+fn vcs_src_dir(e: &Env, g: &GitRef) -> PathBuf {
+    e.cache.dir().join("src").join(vcs_slug(g))
 }
 
 fn parse_name(p: &str) -> Result<Requirement> {
@@ -657,6 +720,12 @@ pub fn dispatch(c: Cli) -> Result<i32> {
 
 // ---------------- install ----------------
 
+/// git 源：非可编辑安装后按 PEP 610 写 direct_url.json
+struct Vcs {
+    g: GitRef,
+    sha: String,
+}
+
 /// 一条待安装/待产出的记录
 struct Plan {
     name: String,
@@ -667,6 +736,9 @@ struct Plan {
     hash: Option<String>,
     requested: bool,
     direct: bool,
+    vcs: Option<Vcs>,
+    /// 装的是可编辑 wheel：同名旧装必须先卸掉，否则残留文件会盖住源码
+    editable: bool,
 }
 
 fn make_resolver<'a>(e: &'a Env, inst: &[InstalledDist], opts: ResolveOptions) -> Resolver<'a> {
@@ -721,13 +793,8 @@ fn resolve_fail(resv: &Resolver<'_>, pending: &[Requirement], err: RipError) -> 
     RipError::Msg(m.trim_end().to_string())
 }
 
-/// 读取 -r 文件：路径进 locs，-e 进 edit，其余作为需求
-fn read_req_file(
-    f: &Path,
-    roots: &mut Vec<Requirement>,
-    locs: &mut Vec<Local>,
-    edit: &mut Vec<PathBuf>,
-) -> Result<()> {
+/// 读取 -r 文件：路径进 locs，-e 也进 locs，其余作为需求
+fn read_req_file(f: &Path, roots: &mut Vec<Requirement>, locs: &mut Vec<Local>) -> Result<()> {
     let text = read_text(f)?;
     for raw in text.lines() {
         let l = strip_line(raw);
@@ -738,10 +805,14 @@ fn read_req_file(
             .strip_prefix("-e ")
             .or_else(|| l.strip_prefix("--editable "))
         {
-            edit.push(PathBuf::from(rest.trim()));
+            add_edit(rest, locs)?;
             continue;
         }
         if l.starts_with('-') {
+            continue;
+        }
+        if let Some((g, nm)) = vcs_spec(&l) {
+            locs.push(Local::Git(egg_or(g, nm), false));
             continue;
         }
         if let Some(lo) = classify(&l) {
@@ -782,31 +853,35 @@ fn apply_constraints(files: &[PathBuf], roots: &mut [Requirement]) -> Result<()>
     Ok(())
 }
 
-/// 收集命令行 + requirements 文件里的输入
+/// 收集命令行 + requirements 文件 + -e 里的输入
 fn collect_inputs(
     packages: &[String],
     req_files: &[PathBuf],
     cons_files: &[PathBuf],
-) -> Result<(Vec<Requirement>, Vec<Local>, Vec<PathBuf>)> {
+    edits: &[String],
+) -> Result<(Vec<Requirement>, Vec<Local>)> {
     let mut roots: Vec<Requirement> = Vec::new();
     let mut locs: Vec<Local> = Vec::new();
-    let mut edit: Vec<PathBuf> = Vec::new();
     for p in packages {
+        if let Some((g, nm)) = vcs_spec(p) {
+            locs.push(Local::Git(egg_or(g, nm), false));
+            continue;
+        }
         match classify(p) {
             Some(lo) => locs.push(lo),
             None => roots.push(parse_name(p)?),
         }
     }
     for f in req_files {
-        read_req_file(f, &mut roots, &mut locs, &mut edit)?;
+        read_req_file(f, &mut roots, &mut locs)?;
+    }
+    for x in edits {
+        add_edit(x, &mut locs)?;
     }
     if !cons_files.is_empty() {
         apply_constraints(cons_files, &mut roots)?;
     }
-    for p in &edit {
-        locs.push(Local::Dir(p.clone()));
-    }
-    Ok((roots, locs, edit))
+    Ok((roots, locs))
 }
 
 /// 本地项目（目录或 sdist）-> wheel，name 只用于打印
@@ -822,6 +897,24 @@ fn build_local(e: &Env, p: &Path, no_iso: bool, name: &str) -> Result<PathBuf> {
         sdist::build_wheel_ex(&zip, &e.info, &e.cache.wheel_dir(), &opts)
     } else {
         sdist::build_wheel_ex(p, &e.info, &e.cache.wheel_dir(), &opts)
+    }
+}
+
+/// -e 构建：优先 PEP 660；后端不支持时回退普通 wheel。返回 (wheel, 是否真可编辑)
+fn build_editable(e: &Env, root: &Path, no_iso: bool, name: &str) -> Result<(PathBuf, bool)> {
+    eprintln!("  Building editable for {name} (pyproject.toml)");
+    let opts = BuildOpts {
+        no_isolation: no_iso,
+        quiet: e.o.quiet,
+        extra_requires: Vec::new(),
+    };
+    match sdist::build_editable_ex(root, &e.info, &e.cache.wheel_dir(), &opts) {
+        Ok(w) => Ok((w, true)),
+        Err(err) if sdist::no_editable(&err) => {
+            warn("editable installs are built as regular wheels");
+            Ok((build_local(e, root, no_iso, name)?, false))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -923,6 +1016,8 @@ fn build_plans(
             hash,
             requested: rd.requested,
             direct: rd.direct_url.is_some(),
+            vcs: None,
+            editable: false,
         });
     }
     for lo in locs {
@@ -948,6 +1043,8 @@ fn build_plans(
                     hash: sha256_of(p).map(|h| format!("sha256={h}")),
                     requested: true,
                     direct: true,
+                    vcs: None,
+                    editable: false,
                 });
             }
             Local::WheelUrl(lnk) => {
@@ -963,6 +1060,8 @@ fn build_plans(
                     hash: None,
                     requested: true,
                     direct: true,
+                    vcs: None,
+                    editable: false,
                 });
             }
             Local::Sdist(p) => {
@@ -988,6 +1087,8 @@ fn build_plans(
                     hash: sha256_of(p).map(|h| format!("sha256={h}")),
                     requested: true,
                     direct: true,
+                    vcs: None,
+                    editable: false,
                 });
             }
             Local::Dir(p) => {
@@ -1021,6 +1122,122 @@ fn build_plans(
                     hash: None,
                     requested: true,
                     direct: true,
+                    vcs: None,
+                    editable: false,
+                });
+            }
+            Local::Edit(p) => {
+                let disp = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                eprintln!("Processing {}", p.display());
+                let whl = if dry {
+                    eprintln!("  Building editable for {disp} (pyproject.toml)");
+                    None
+                } else {
+                    Some(build_editable(e, p, no_iso, &disp)?)
+                };
+                let (ok, whl) = match whl {
+                    Some((w, ok)) => (ok, Some(w)),
+                    None => (true, None),
+                };
+                let (nm, disp, ver) = match &whl {
+                    Some(w) => {
+                        let f = w
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        whl_nv(&f)
+                    }
+                    None => (metadata::canonicalize_name(&disp), disp, String::new()),
+                };
+                // 后端不支持 PEP 660 而回退成普通 wheel 时，不能把目录当 editable 记进 direct_url
+                let url = match (&whl, ok) {
+                    (Some(w), false) => path_url(w),
+                    _ => path_url(p),
+                };
+                plans.push(Plan {
+                    name: nm,
+                    display: disp,
+                    version: ver,
+                    whl,
+                    url,
+                    hash: None,
+                    requested: true,
+                    direct: true,
+                    vcs: None,
+                    editable: ok,
+                });
+            }
+            Local::Git(g, ed) => {
+                let disp = g.egg.clone().unwrap_or_else(|| vcs_slug(g));
+                eprintln!("Collecting {disp}");
+                // 可编辑的克隆要留下给解释器指路，普通安装用完即弃
+                let tmp = if *ed {
+                    None
+                } else {
+                    Some(
+                        tempfile::Builder::new()
+                            .prefix("rip-git-")
+                            .tempdir()
+                            .map_err(RipError::Io)?,
+                    )
+                };
+                let dst = match &tmp {
+                    Some(d) => d.path().join("src"),
+                    None => vcs_src_dir(e, g),
+                };
+                let sha = vcs::clone(g, &dst, e.o.quiet)?;
+                let root = match &g.subdir {
+                    Some(s) => dst.join(s),
+                    None => dst.clone(),
+                };
+                if !root.is_dir() {
+                    return Err(RipError::msg(format!(
+                        "ERROR: subdirectory {} not found in {}",
+                        root.strip_prefix(&dst).unwrap_or(&root).display(),
+                        g.url
+                    )));
+                }
+                let (whl, ed_ok) = if dry {
+                    let kind = if *ed { "editable" } else { "wheel" };
+                    eprintln!("  Building {kind} for {disp} (pyproject.toml)");
+                    (None, false)
+                } else if *ed {
+                    let (w, ok) = build_editable(e, &root, no_iso, &disp)?;
+                    (Some(w), ok)
+                } else {
+                    (Some(build_local(e, &root, no_iso, &disp)?), false)
+                };
+                let (nm, disp, ver) = match &whl {
+                    Some(w) => {
+                        let f = w
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        whl_nv(&f)
+                    }
+                    None => (metadata::canonicalize_name(&disp), disp, String::new()),
+                };
+                // 真可编辑：direct_url 交给 install_wheel 写 file://+dir_info（pip 同款）；
+                // 其余按 PEP 610 只写 vcs_info
+                let (url, vcs) = if ed_ok {
+                    (path_url(&dst), None)
+                } else {
+                    (None, Some(Vcs { g: g.clone(), sha }))
+                };
+                plans.push(Plan {
+                    name: nm,
+                    display: disp,
+                    version: ver,
+                    whl,
+                    url,
+                    hash: None,
+                    requested: true,
+                    direct: true,
+                    vcs,
+                    editable: ed_ok,
                 });
             }
         }
@@ -1053,10 +1270,7 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
         .or_else(|| a.root.as_ref().map(|r| root_prefix(r, &e.info.prefix)));
     let ipaths = installed_paths(&e.info, tgt.as_deref(), a.user)?;
     let inst = metadata::list_installed(&ipaths)?;
-    let (roots, locs, edit) = collect_inputs(&a.packages, &a.requirements, &a.constraints)?;
-    if !edit.is_empty() {
-        warn("editable installs are built as regular wheels");
-    }
+    let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &a.editables)?;
 
     if a.require_hashes {
         let mut bad: Vec<String> = Vec::new();
@@ -1162,11 +1376,11 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
             Some(w) => w.clone(),
             None => continue,
         };
-        // 升级/覆盖安装：先卸旧版本，再装
+        // 升级/覆盖安装：先卸旧版本，再装；可编辑装必须清干净，否则残留文件盖住源码
         if !a.ignore_installed {
             if let Some(old) = metadata::find_installed(&p.name, &ipaths)? {
                 let same = old.version == p.version;
-                if a.force_reinstall || !same {
+                if a.force_reinstall || !same || p.editable || old.editable {
                     note(&e.o, &format!("  Attempting uninstall: {}", old.name));
                     note(
                         &e.o,
@@ -1190,8 +1404,21 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
                 }
             }
         }
-        let durl = if p.direct { p.url.clone() } else { None };
+        let durl = if p.vcs.is_none() && p.direct {
+            p.url.clone()
+        } else {
+            None
+        };
         ins.install_wheel(&w, p.requested, durl.as_deref())?;
+        // VCS 源的 direct_url 在这里补写：install_wheel 只认 file:// 形态，表达不了 vcs_info
+        if let Some(v) = &p.vcs {
+            if let Some(d) = metadata::find_installed(&p.name, &ipaths)? {
+                std::fs::write(
+                    d.dist_info.join("direct_url.json"),
+                    vcs::direct_url_json(&v.g, &v.sha),
+                )?;
+            }
+        }
         done.push(format!("{}-{}", p.display, p.version));
     }
     if !done.is_empty() {
@@ -1323,7 +1550,7 @@ fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
     }
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
-    let (roots, locs, _edit) = collect_inputs(&a.packages, &a.requirements, &a.constraints)?;
+    let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &[])?;
     let opts = ResolveOptions {
         upgrade: a.upgrade,
         pre: a.pre,
@@ -1376,7 +1603,7 @@ fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
                 let p = e.client.download(lnk, &a.dest)?;
                 println!("Saved {}", p.display());
             }
-            Local::Dir(_) => {}
+            Local::Dir(_) | Local::Edit(_) | Local::Git(_, _) => {}
         }
     }
     Ok(0)
@@ -1395,7 +1622,7 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
     std::fs::create_dir_all(&a.wheel_dir)?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
-    let (roots, locs, _edit) = collect_inputs(&a.packages, &a.requirements, &[])?;
+    let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &[], &[])?;
     let opts = ResolveOptions {
         pre: a.pre,
         no_deps: a.no_deps,
@@ -1470,6 +1697,32 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
                 whls.push(build_local(e, p, a.no_build_isolation, &nm)?);
+            }
+            Local::Edit(p) => {
+                let nm = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let (w, _) = build_editable(e, p, a.no_build_isolation, &nm)?;
+                whls.push(w);
+            }
+            Local::Git(g, ed) => {
+                let nm = g.egg.clone().unwrap_or_else(|| g.url.clone());
+                let d = tempfile::Builder::new()
+                    .prefix("rip-git-")
+                    .tempdir()
+                    .map_err(RipError::Io)?;
+                let dst = d.path().join("src");
+                vcs::clone(g, &dst, e.o.quiet)?;
+                let root = match &g.subdir {
+                    Some(s) => dst.join(s),
+                    None => dst.clone(),
+                };
+                whls.push(if *ed {
+                    build_editable(e, &root, a.no_build_isolation, &nm)?.0
+                } else {
+                    build_local(e, &root, a.no_build_isolation, &nm)?
+                });
             }
             Local::WheelUrl(lnk) => {
                 if let Some(p) = materialize(e, lnk, false, a.no_build_isolation)? {
@@ -2224,7 +2477,7 @@ fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
     let e = boot(c, &a.idx)?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
-    let (roots, _locs, _edit) = collect_inputs(&a.packages, &a.requirements, &[])?;
+    let (roots, _locs) = collect_inputs(&a.packages, &a.requirements, &[], &[])?;
     let opts = ResolveOptions {
         pre: a.pre,
         ignore_installed: true,
