@@ -12,6 +12,17 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// 判断两个路径是否指向同一个文件（含规范化回退）
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
 const SIMPLE_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, text/html;q=0.1";
 
 #[derive(Debug, Clone, Default)]
@@ -175,7 +186,10 @@ impl IndexClient {
         }
         if let Some(cp) = self.cache.wheel_path(&fname) {
             if cp.is_file() && self.verify(&cp, want.as_deref()) {
-                fs::copy(&cp, &dst)?;
+                // 目标目录就是缓存目录时不能自己拷自己（Windows 会报 os error 32）
+                if !same_path(&cp, &dst) {
+                    fs::copy(&cp, &dst)?;
+                }
                 return Ok(dst);
             }
             let _ = fs::remove_file(&cp);

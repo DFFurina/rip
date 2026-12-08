@@ -1,5 +1,410 @@
-// cli 骨架占位（cliapi 会完整实现）
+// CLI 层：参数定义与入口
+pub mod handlers;
+
+use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
+use std::path::PathBuf;
+
+/// 子命令顺序即 help 顺序（与 pip 一致）
+pub const CMDS: [&str; 18] = [
+    "install",
+    "lock",
+    "download",
+    "uninstall",
+    "freeze",
+    "inspect",
+    "list",
+    "show",
+    "check",
+    "config",
+    "search",
+    "cache",
+    "index",
+    "wheel",
+    "hash",
+    "completion",
+    "debug",
+    "help",
+];
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "rip",
+    version,
+    about = "A Rust port of pip: install and manage Python packages",
+    disable_help_subcommand = true
+)]
+pub struct Cli {
+    #[arg(short = 'v', long = "verbose", global = true, action = ArgAction::Count,
+          help = "Give more output. Option is additive")]
+    pub verbose: u8,
+    #[arg(short = 'q', long = "quiet", global = true, action = ArgAction::Count,
+          help = "Give less output. Option is additive")]
+    pub quiet: u8,
+    #[arg(long = "no-cache-dir", global = true, help = "Disable the cache")]
+    pub no_cache_dir: bool,
+    #[arg(long = "isolated", global = true,
+          help = "Ignore the environment variables and the user configuration")]
+    pub isolated: bool,
+    #[arg(long = "proxy", global = true, value_name = "URL",
+          help = "Specify a proxy in the form scheme://[user:passwd@]proxy.server:port")]
+    pub proxy: Option<String>,
+    #[arg(long = "timeout", global = true, value_name = "SEC",
+          help = "Set the socket timeout (default 15 seconds)")]
+    pub timeout: Option<f64>,
+    #[arg(long = "retries", global = true, value_name = "N",
+          help = "Maximum number of retries each connection should attempt (default 5)")]
+    pub retries: Option<u32>,
+    #[arg(long = "require-virtualenv", global = true,
+          help = "Allow rip to run only in a virtual environment")]
+    pub require_virtualenv: bool,
+    #[arg(long = "log", global = true, value_name = "PATH",
+          help = "Path to a verbose appending log")]
+    pub log: Option<PathBuf>,
+    #[arg(long = "disable-pip-version-check", global = true,
+          help = "Don't check PyPI for a newer version of rip")]
+    pub disable_pip_version_check: bool,
+    #[arg(long = "python", global = true, value_name = "EXE",
+          help = "Target interpreter to operate on (rip extension)")]
+    pub python: Option<String>,
+    #[arg(long = "no-color", global = true, help = "Suppress colored output")]
+    pub no_color: bool,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum Cmd {
+    /// Install packages
+    Install(InstallArgs),
+    /// Lock packages and their dependencies (PEP 751)
+    Lock(LockArgs),
+    /// Download packages
+    Download(DownloadArgs),
+    /// Uninstall packages
+    Uninstall(UninstallArgs),
+    /// Output installed packages in requirements format
+    Freeze(FreezeArgs),
+    /// Inspect the Python environment
+    Inspect(InspectArgs),
+    /// List installed packages
+    List(ListArgs),
+    /// Show information about one or more installed packages
+    Show(ShowArgs),
+    /// Verify installed packages have compatible dependencies
+    Check(CheckArgs),
+    /// Manage local and global configuration
+    Config(ConfigArgs),
+    /// Search PyPI for packages
+    Search(SearchArgs),
+    /// Inspect and manage rip's wheel cache
+    Cache(CacheArgs),
+    /// Inspect information available from package indexes
+    Index(IndexArgs),
+    /// Build wheels from your requirements
+    Wheel(WheelArgs),
+    /// Compute hashes of package archives
+    Hash(HashArgs),
+    /// A helper command used for command completion
+    Completion(CompletionArgs),
+    /// Show information useful for debugging
+    Debug(DebugArgs),
+    /// Show help for commands
+    Help(HelpArgs),
+}
+
+/// 索引相关选项，多个命令共用
+#[derive(Args, Debug, Clone, Default)]
+pub struct IdxArgs {
+    #[arg(short = 'i', long = "index-url", value_name = "URL",
+          help = "Base URL of the Python Package Index")]
+    pub index_url: Option<String>,
+    #[arg(long = "extra-index-url", value_name = "URL", action = ArgAction::Append,
+          help = "Extra URLs of package indexes to use in addition to --index-url")]
+    pub extra_index_urls: Vec<String>,
+    #[arg(short = 'f', long = "find-links", value_name = "URL", action = ArgAction::Append,
+          help = "Look for archives in this directory or on this HTML page")]
+    pub find_links: Vec<String>,
+    #[arg(long = "no-index", help = "Ignore package index, only use --find-links")]
+    pub no_index: bool,
+    #[arg(long = "trusted-host", value_name = "HOSTNAME", action = ArgAction::Append,
+          help = "Mark this host or host:port as trusted")]
+    pub trusted_hosts: Vec<String>,
+    #[arg(long = "only-binary", value_name = "FORMAT", action = ArgAction::Append,
+          help = "Do not use source packages")]
+    pub only_binary: Vec<String>,
+    #[arg(long = "no-binary", value_name = "FORMAT", action = ArgAction::Append,
+          help = "Do not use binary packages")]
+    pub no_binary: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct InstallArgs {
+    #[arg(value_name = "PACKAGE|PATH")]
+    pub packages: Vec<String>,
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(short = 'c', long = "constraint", value_name = "FILE", action = ArgAction::Append)]
+    pub constraints: Vec<PathBuf>,
+    #[arg(short = 'e', long = "editable", value_name = "PATH", action = ArgAction::Append)]
+    pub editables: Vec<String>,
+    #[arg(short = 't', long = "target", value_name = "DIR")]
+    pub target: Option<PathBuf>,
+    #[arg(long = "user")] pub user: bool,
+    #[arg(long = "prefix", value_name = "DIR")] pub prefix: Option<PathBuf>,
+    #[arg(short = 'U', long = "upgrade")] pub upgrade: bool,
+    #[arg(long = "force-reinstall")] pub force_reinstall: bool,
+    #[arg(short = 'I', long = "ignore-installed")] pub ignore_installed: bool,
+    #[arg(long = "no-deps")] pub no_deps: bool,
+    #[arg(long = "pre", help = "Include pre-release and development versions")]
+    pub pre: bool,
+    #[arg(long = "dry-run")] pub dry_run: bool,
+    #[arg(long = "report", value_name = "FILE")] pub report: Option<PathBuf>,
+    #[arg(long = "require-hashes")] pub require_hashes: bool,
+    #[arg(long = "no-build-isolation")] pub no_build_isolation: bool,
+    #[arg(long = "no-compile")] pub no_compile: bool,
+    #[arg(long = "root", value_name = "DIR")] pub root: Option<PathBuf>,
+    #[arg(long = "progress-bar", value_name = "MODE")] pub progress_bar: Option<String>,
+    #[arg(long = "no-warn-script-location")] pub no_warn_script_location: bool,
+    #[command(flatten)] pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct DownloadArgs {
+    #[arg(value_name = "PACKAGE|PATH")] pub packages: Vec<String>,
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(short = 'c', long = "constraint", value_name = "FILE", action = ArgAction::Append)]
+    pub constraints: Vec<PathBuf>,
+    #[arg(short = 'd', long = "dest", value_name = "DIR", default_value = ".")]
+    pub dest: PathBuf,
+    #[arg(long = "no-deps")] pub no_deps: bool,
+    #[arg(long = "pre")] pub pre: bool,
+    #[arg(short = 'U', long = "upgrade")] pub upgrade: bool,
+    #[arg(long = "force-reinstall")] pub force_reinstall: bool,
+    #[arg(short = 'I', long = "ignore-installed")] pub ignore_installed: bool,
+    #[arg(long = "no-build-isolation")] pub no_build_isolation: bool,
+    #[arg(long = "platform", value_name = "PLATFORM")] pub platform: Option<String>,
+    #[arg(long = "python-version", value_name = "VERSION")] pub python_version: Option<String>,
+    #[arg(long = "implementation", value_name = "IMPL")] pub implementation: Option<String>,
+    #[arg(long = "abi", value_name = "ABI")] pub abi: Option<String>,
+    #[command(flatten)] pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct WheelArgs {
+    #[arg(value_name = "PACKAGE|PATH")] pub packages: Vec<String>,
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(short = 'w', long = "wheel-dir", value_name = "DIR", default_value = ".")]
+    pub wheel_dir: PathBuf,
+    #[arg(long = "no-deps")] pub no_deps: bool,
+    #[arg(long = "pre")] pub pre: bool,
+    #[arg(long = "no-build-isolation")] pub no_build_isolation: bool,
+    #[command(flatten)] pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct UninstallArgs {
+    #[arg(value_name = "PACKAGE")] pub packages: Vec<String>,
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(short = 'y', long = "yes", help = "Don't ask for confirmation of uninstall deletions")]
+    pub yes: bool,
+    #[arg(long = "dry-run")] pub dry_run: bool,
+    #[arg(long = "root", value_name = "DIR")] pub root: Option<PathBuf>,
+    #[arg(long = "no-warn-script-location")] pub no_warn_script_location: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ListFormat {
+    Columns,
+    Freeze,
+    Json,
+}
+
+#[derive(Args, Debug)]
+pub struct ListArgs {
+    #[arg(short = 'o', long = "outdated", help = "List outdated packages")]
+    pub outdated: bool,
+    #[arg(short = 'u', long = "uptodate", help = "List uptodate packages")]
+    pub uptodate: bool,
+    #[arg(short = 'e', long = "editable", help = "List editable projects")]
+    pub editable: bool,
+    #[arg(short = 'l', long = "local",
+          help = "If in a virtualenv that has global access, do not list globally-installed packages")]
+    pub local: bool,
+    #[arg(long = "user", help = "Only output packages installed in user-site")]
+    pub user: bool,
+    #[arg(long = "path", value_name = "DIR", action = ArgAction::Append,
+          help = "Restrict to the specified installation path")]
+    pub path: Vec<PathBuf>,
+    #[arg(long = "pre", help = "Include pre-release and development versions")]
+    pub pre: bool,
+    #[arg(long = "not-required", help = "List packages that are not dependencies of installed packages")]
+    pub not_required: bool,
+    #[arg(long = "exclude-editable", help = "Exclude editable package from output")]
+    pub exclude_editable: bool,
+    #[arg(long = "include-editable", help = "Include editable package from output")]
+    pub include_editable: bool,
+    #[arg(long = "format", value_name = "columns|freeze|json", value_enum)]
+    pub format: Option<ListFormat>,
+}
+
+#[derive(Args, Debug)]
+pub struct ShowArgs {
+    #[arg(value_name = "PACKAGE")] pub packages: Vec<String>,
+    #[arg(short = 'f', long = "files", help = "Show the full list of installed files")]
+    pub files: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct FreezeArgs {
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(long = "all", help = "Do not skip these packages: pip, setuptools, wheel, distribute")]
+    pub all: bool,
+    #[arg(short = 'l', long = "local", help = "Only output packages in the current virtualenv")]
+    pub local: bool,
+    #[arg(long = "user", help = "Only output packages installed in user-site")]
+    pub user: bool,
+    #[arg(long = "path", value_name = "DIR", action = ArgAction::Append)]
+    pub path: Vec<PathBuf>,
+    #[arg(long = "exclude-editable", help = "Exclude editable package from output")]
+    pub exclude_editable: bool,
+    #[arg(long = "skip", value_name = "PKG", action = ArgAction::Append)]
+    pub skip: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CheckArgs {}
+
+#[derive(Args, Debug)]
+pub struct ConfigArgs {
+    #[arg(long = "list", help = "List the active configuration")]
+    pub list: bool,
+    #[arg(long = "get", value_name = "KEY", help = "Get the value associated with command.option")]
+    pub get: Option<String>,
+    #[arg(long = "set", value_names = ["KEY", "VALUE"], num_args = 2,
+          help = "Set the value associated with command.option")]
+    pub set: Option<Vec<String>>,
+    #[arg(long = "unset", value_name = "KEY", help = "Unset the value associated with command.option")]
+    pub unset: Option<String>,
+    #[arg(long = "edit", help = "Edit the configuration file in an editor")]
+    pub edit: bool,
+    #[arg(long = "global", help = "Use the system-wide configuration file only")]
+    pub global_scope: bool,
+    #[arg(long = "user", help = "Use the user configuration file only")]
+    pub user: bool,
+    #[arg(long = "site", help = "Use the current environment configuration file only")]
+    pub site: bool,
+    #[arg(long = "file", value_name = "FILE", help = "Operate on this configuration file")]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct SearchArgs {
+    #[arg(value_name = "QUERY")] pub query: Vec<String>,
+    #[arg(short = 'i', long = "index", value_name = "URL")]
+    pub index: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct CacheArgs {
+    #[command(subcommand)] pub cmd: CacheCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CacheCmd {
+    /// Show the cache directory
+    Dir,
+    /// Show information about the cache
+    Info,
+    /// List filenames in the cache
+    List { #[arg(value_name = "PATTERN")] pattern: Option<String> },
+    /// Remove one or more files from the cache
+    Remove { #[arg(value_name = "PATTERN")] pattern: String },
+    /// Remove all items from the cache
+    Purge,
+}
+
+#[derive(Args, Debug)]
+pub struct IndexArgs {
+    #[command(subcommand)] pub cmd: IndexCmd,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum IndexCmd {
+    /// List available versions of a package
+    Versions(VersionsArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct VersionsArgs {
+    #[arg(value_name = "PACKAGE")] pub package: String,
+    #[arg(long = "pre")] pub pre: bool,
+    #[arg(long = "json")] pub json: bool,
+    #[command(flatten)] pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct HashArgs {
+    #[arg(value_name = "FILE")] pub files: Vec<PathBuf>,
+    #[arg(short = 'a', long = "algorithm", value_name = "ALGORITHM", action = ArgAction::Append,
+          help = "The hash algorithm to use: sha256, sha384, sha512")]
+    pub algorithm: Vec<String>,
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct CompletionArgs {
+    #[arg(short = 'b', long = "bash")] pub bash: bool,
+    #[arg(short = 'z', long = "zsh")] pub zsh: bool,
+    #[arg(short = 'f', long = "fish")] pub fish: bool,
+    #[arg(short = 'p', long = "powershell")] pub powershell: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DebugArgs {
+    #[arg(long = "platform", value_name = "PLATFORM")] pub platform: Option<String>,
+    #[arg(long = "python-version", value_name = "VERSION")] pub python_version: Option<String>,
+    #[arg(long = "implementation", value_name = "IMPL")] pub implementation: Option<String>,
+    #[arg(long = "abi", value_name = "ABI")] pub abi: Option<String>,
+    #[arg(long = "list-installed")] pub list_installed: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct InspectArgs {
+    #[arg(long = "local")] pub local: bool,
+    #[arg(long = "user")] pub user: bool,
+    #[arg(long = "path", value_name = "DIR", action = ArgAction::Append)]
+    pub path: Vec<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct LockArgs {
+    #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
+    pub requirements: Vec<PathBuf>,
+    #[arg(value_name = "PACKAGE")] pub packages: Vec<String>,
+    #[arg(short = 'o', long = "output", value_name = "FILE", default_value = "pylock.toml")]
+    pub output: PathBuf,
+    #[arg(long = "pre")] pub pre: bool,
+    #[command(flatten)] pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct HelpArgs {
+    #[arg(value_name = "COMMAND")] pub command: Option<String>,
+}
+
+/// 入口：解析参数并把错误转成退出码
 pub fn run() -> i32 {
-    println!("rip {}", env!("CARGO_PKG_VERSION"));
-    0
+    let cli = Cli::parse();
+    match handlers::dispatch(cli) {
+        Ok(rc) => rc,
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
 }

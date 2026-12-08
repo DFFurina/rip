@@ -1,0 +1,2152 @@
+// CLI 子命令实现
+use crate::cli::{
+    CacheArgs, CacheCmd, Cli, Cmd, CompletionArgs, ConfigArgs, DebugArgs, DownloadArgs, FreezeArgs,
+    HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs, InstallArgs, ListArgs,
+    ListFormat, LockArgs, SearchArgs, ShowArgs, UninstallArgs, WheelArgs, CMDS,
+};
+use crate::core::config::{self, Config};
+use crate::core::error::{fail, Result, RipError};
+use crate::core::index::{Cache, FileLink, IndexClient, IndexConfig};
+use crate::core::install::{
+    check_requirements, format_table, freeze_lines, installed_paths, scheme_for, show_dist,
+    FreezeOptions, InstallOptions, Installer,
+};
+use crate::core::metadata::{self, InstalledDist};
+use crate::core::pep425::TagSet;
+use crate::core::pep440::Version;
+use crate::core::pep508::{self, MarkerEnv, Requirement};
+use crate::core::pyenv::{self, InterpInfo};
+use crate::core::resolver::{self, ResolveOptions, ResolvedDist, Resolver};
+use crate::core::sdist::{self, BuildOpts};
+use clap::CommandFactory;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Component, Path, PathBuf};
+
+const VER: &str = env!("CARGO_PKG_VERSION");
+
+// ---------------- 公共准备 ----------------
+
+/// 生效的全局设置（命令行 > 环境变量 > 配置文件 > 默认值）
+struct Opts {
+    cfg: Config,
+    index_url: String,
+    extras: Vec<String>,
+    find_links: Vec<String>,
+    trusted: Vec<String>,
+    only_binary: Vec<String>,
+    no_binary: Vec<String>,
+    timeout: u64,
+    retries: u32,
+    proxy: Option<String>,
+    no_cache: bool,
+    quiet: bool,
+    verbose: u8,
+}
+
+/// 运行环境：解释器 + tag 表 + 索引客户端 + 缓存
+struct Env {
+    o: Opts,
+    info: InterpInfo,
+    tags: TagSet,
+    menv: MarkerEnv,
+    client: IndexClient,
+    cache: Cache,
+}
+
+/// PIP_CONFIG_FILE / RIP_CONFIG_FILE 指定的额外配置文件
+fn config_file() -> Option<PathBuf> {
+    for k in ["RIP_CONFIG_FILE", "PIP_CONFIG_FILE"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim().to_string();
+            if !v.is_empty() && v != "os.devnull" {
+                return Some(PathBuf::from(v));
+            }
+        }
+    }
+    None
+}
+
+/// 去掉行内注释与首尾空白
+fn strip_line(s: &str) -> String {
+    let s = s.trim();
+    let s = match s.find(" #") {
+        Some(i) => &s[..i],
+        None => s,
+    };
+    s.trim().to_string()
+}
+
+/// 逗号分隔的 --only-binary/--no-binary 取值
+fn split_ctrl(v: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in v {
+        for p in s.split(',') {
+            let p = p.trim();
+            if !p.is_empty() {
+                out.push(p.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn opts_of(c: &Cli, ix: &IdxArgs) -> Opts {
+    let cfg = Config::load(config_file().as_deref(), c.isolated);
+    let g = |k: &str| cfg.get(k);
+    let mut index_url = ix
+        .index_url
+        .clone()
+        .or_else(|| g("global.index-url"))
+        .unwrap_or_else(|| "https://pypi.org/simple".to_string());
+    if ix.no_index {
+        index_url.clear();
+    }
+    let pick = |cli: &[String], key: &str| -> Vec<String> {
+        if cli.is_empty() {
+            cfg.get_all(key)
+        } else {
+            cli.to_vec()
+        }
+    };
+    let timeout = c
+        .timeout
+        .map(|t| t.round().max(1.0) as u64)
+        .or_else(|| {
+            g("global.timeout")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .map(|t| t.round().max(1.0) as u64)
+        })
+        .unwrap_or(15);
+    let retries = c
+        .retries
+        .or_else(|| g("global.retries").and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(5);
+    let extras = pick(&ix.extra_index_urls, "global.extra-index-url");
+    let find_links = pick(&ix.find_links, "global.find-links");
+    let trusted = pick(&ix.trusted_hosts, "global.trusted-host");
+    let only_binary = split_ctrl(&ix.only_binary);
+    let no_binary = split_ctrl(&ix.no_binary);
+    let proxy = c.proxy.clone().or_else(|| g("global.proxy"));
+    let no_cache = c.no_cache_dir || cfg.bool_of("global.no-cache-dir").unwrap_or(false);
+    Opts {
+        index_url,
+        extras,
+        find_links,
+        trusted,
+        only_binary,
+        no_binary,
+        timeout,
+        retries,
+        proxy,
+        no_cache,
+        quiet: c.quiet > 0,
+        verbose: c.verbose,
+        cfg,
+    }
+}
+
+fn ix_config(o: &Opts) -> IndexConfig {
+    IndexConfig {
+        index_url: o.index_url.clone(),
+        extra_index_urls: o.extras.clone(),
+        find_links: o.find_links.clone(),
+        trusted_hosts: o.trusted.clone(),
+        timeout: o.timeout,
+        retries: o.retries,
+        no_cache: o.no_cache,
+        quiet: o.quiet,
+        user_agent: format!("rip/{VER}"),
+        proxy: o.proxy.clone(),
+    }
+}
+
+/// 读配置、探测解释器、建索引客户端
+fn boot(c: &Cli, ix: &IdxArgs) -> Result<Env> {
+    let o = opts_of(c, ix);
+    let exe = pyenv::find_python(c.python.as_deref())?;
+    let info = pyenv::probe(&exe)?;
+    let need = c.require_virtualenv || o.cfg.bool_of("global.require-virtualenv").unwrap_or(false);
+    if need && !info.in_venv {
+        return Err(fail("Could not find an activated virtualenv (required)."));
+    }
+    let tags = TagSet::for_interp(&info);
+    let menv = MarkerEnv::for_interp(&info);
+    let client = IndexClient::new(ix_config(&o));
+    let cache = Cache::open(o.no_cache);
+    Ok(Env {
+        o,
+        info,
+        tags,
+        menv,
+        client,
+        cache,
+    })
+}
+
+/// 进度输出（stderr，-q 抑制）
+fn note(o: &Opts, s: &str) {
+    if !o.quiet {
+        eprintln!("{s}");
+    }
+}
+
+fn warn(s: &str) {
+    eprintln!("WARNING: {s}");
+}
+
+/// 1021 -> "1.0 kB"（十进制单位，与 pip 一致）
+fn human(n: u64) -> String {
+    let f = n as f64;
+    if n < 1000 {
+        return format!("{n} bytes");
+    }
+    if n < 10_000 {
+        return format!("{:.1} kB", f / 1000.0);
+    }
+    if f < 1_000_000.0 {
+        return format!("{} kB", (f / 1000.0) as u64);
+    }
+    if f < 1_000_000_000.0 {
+        return format!("{:.1} MB", f / 1_000_000.0);
+    }
+    if f < 1_000_000_000_000.0 {
+        return format!("{:.1} GB", f / 1_000_000_000.0);
+    }
+    format!("{:.1} TB", f / 1_000_000_000_000.0)
+}
+
+/// 名字列表折行（超过 70 列换行，续行缩进 4 空格）
+fn wrap_names(prefix: &str, names: &[String]) -> String {
+    let mut s = String::from(prefix);
+    let mut col = prefix.chars().count();
+    for (i, n) in names.iter().enumerate() {
+        if i == 0 {
+            s.push_str(n);
+            col += n.chars().count();
+            continue;
+        }
+        let piece = format!(", {n}");
+        if col + piece.chars().count() > 70 {
+            s.push_str(",\n    ");
+            s.push_str(n);
+            col = 4 + n.chars().count();
+        } else {
+            s.push_str(&piece);
+            col += piece.chars().count();
+        }
+    }
+    s
+}
+
+/// 依赖声明里的展示名：name[extras]specifier
+fn req_head(rq: &Requirement) -> String {
+    let mut s = if rq.name.is_empty() {
+        rq.canonical_name.clone()
+    } else {
+        rq.name.clone()
+    };
+    if !rq.extras.is_empty() {
+        s.push('[');
+        s.push_str(&rq.extras.join(","));
+        s.push(']');
+    }
+    if !rq.specifier.is_empty() {
+        s.push_str(&rq.specifier.to_string());
+    }
+    s
+}
+
+fn satisfied(rq: &Requirement, ver: &str) -> bool {
+    if rq.specifier.is_empty() {
+        return true;
+    }
+    match Version::parse(ver) {
+        Ok(v) => rq.specifier.contains(&v),
+        Err(_) => false,
+    }
+}
+
+fn dist_dir(d: &InstalledDist) -> String {
+    d.dist_info
+        .parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default()
+}
+
+/// wheel 文件名 -> (canonical name, display name, version)
+fn whl_nv(fname: &str) -> (String, String, String) {
+    let stem = fname.strip_suffix(".whl").unwrap_or(fname);
+    let mut it = stem.splitn(3, '-');
+    let n = it.next().unwrap_or("").replace('_', "-");
+    let v = it.next().unwrap_or("").to_string();
+    (metadata::canonicalize_name(&n), n, v)
+}
+
+/// wheel 文件名里的 tag 段
+fn tag_of_wheel(fname: &str) -> Option<String> {
+    let stem = fname.strip_suffix(".whl")?;
+    let parts: Vec<&str> = stem.rsplitn(4, '-').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    Some(format!("{}-{}-{}", parts[2], parts[1], parts[0]))
+}
+
+/// tag 是否被当前解释器接受
+fn wheel_ok(tags: &TagSet, fname: &str) -> bool {
+    match tag_of_wheel(fname) {
+        Some(t) => TagSet::expand_tag_str(&t).iter().any(|x| tags.supports(x)),
+        None => true,
+    }
+}
+
+fn size_of(lnk: &FileLink) -> String {
+    match lnk.size {
+        Some(n) => format!("{} ({})", lnk.filename, human(n)),
+        None => lnk.filename.clone(),
+    }
+}
+
+fn read_text(p: &Path) -> Result<String> {
+    std::fs::read_to_string(p).map_err(|e| fail(format!("Could not open {}: {e}", p.display())))
+}
+
+fn path_url(p: &Path) -> Option<String> {
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    url::Url::from_file_path(&abs).ok().map(|u| u.to_string())
+}
+
+fn sha256_of(p: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let data = std::fs::read(p).ok()?;
+    Some(hex::encode(Sha256::digest(&data)))
+}
+
+/// 本地输入：wheel / sdist / 项目目录 / URL wheel
+enum Local {
+    Wheel(PathBuf),
+    WheelUrl(FileLink),
+    Sdist(PathBuf),
+    Dir(PathBuf),
+}
+
+fn classify(p: &str) -> Option<Local> {
+    let low = p.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        let path_part = p.split(['?', '#']).next().unwrap_or(p);
+        if path_part.to_ascii_lowercase().ends_with(".whl") {
+            let fname = path_part
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            return Some(Local::WheelUrl(FileLink {
+                filename: fname,
+                url: p.to_string(),
+                hashes: Vec::new(),
+                requires_python: None,
+                yanked: None,
+                size: None,
+            }));
+        }
+        return None;
+    }
+    let path = Path::new(p);
+    if !path.exists() {
+        return None;
+    }
+    if low.ends_with(".whl") {
+        Some(Local::Wheel(path.to_path_buf()))
+    } else if low.ends_with(".tar.gz")
+        || low.ends_with(".tgz")
+        || low.ends_with(".zip")
+        || low.ends_with(".tar.bz2")
+    {
+        Some(Local::Sdist(path.to_path_buf()))
+    } else if path.is_dir() {
+        Some(Local::Dir(path.to_path_buf()))
+    } else {
+        None
+    }
+}
+
+fn parse_name(p: &str) -> Result<Requirement> {
+    Requirement::parse(p).map_err(|_| fail(format!("Invalid requirement: '{p}'")))
+}
+
+/// 把目录打包成 zip，交给 build_wheel_ex（它只吃归档）
+fn zip_dir(src: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
+    let tmp = tempfile::Builder::new()
+        .prefix("rip-src-")
+        .tempdir()
+        .map_err(RipError::Io)?;
+    let dst = tmp.path().join("src.zip");
+    let f = std::fs::File::create(&dst)?;
+    let mut w = zip::ZipWriter::new(f);
+    let mut stack = vec![src.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for ent in std::fs::read_dir(&d)?.flatten() {
+            let p = ent.path();
+            let nm = ent
+                .file_name()
+                .to_string_lossy()
+                .to_string();
+            if nm == ".git" || nm == "target" || nm == "__pycache__" || nm == ".venv" {
+                continue;
+            }
+            if p.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            let rel = p.strip_prefix(src).unwrap_or(&p);
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            w.start_file(rel, zip::write::SimpleFileOptions::default())?;
+            w.write_all(&std::fs::read(&p)?)?;
+        }
+    }
+    w.finish()?;
+    Ok((tmp, dst))
+}
+
+/// 取需求行指向的本地文件（hash -r 用）
+fn req_file_of(line: &str) -> Option<PathBuf> {
+    if let Ok(Some(rq)) = pep508::parse_req_line(line) {
+        if let Some(u) = &rq.url {
+            let p = if let Some(rest) = u.strip_prefix("file://") {
+                let rest = rest.trim_start_matches('/');
+                PathBuf::from(rest)
+            } else {
+                PathBuf::from(u)
+            };
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        let stem = metadata::canonicalize_name(&rq.name);
+        if let Ok(rd) = std::fs::read_dir(".") {
+            for e in rd.flatten() {
+                let nm = e.file_name().to_string_lossy().to_lowercase();
+                if nm.starts_with(&format!("{stem}-"))
+                    && (nm.ends_with(".whl") || nm.ends_with(".tar.gz") || nm.ends_with(".zip"))
+                {
+                    return Some(e.path());
+                }
+            }
+        }
+        return None;
+    }
+    let p = PathBuf::from(line);
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+// ---------------- 分发 ----------------
+
+pub fn dispatch(c: Cli) -> Result<i32> {
+    match &c.cmd {
+        Cmd::Install(a) => cmd_install(&c, a),
+        Cmd::Lock(a) => cmd_lock(&c, a),
+        Cmd::Download(a) => cmd_download(&c, a),
+        Cmd::Uninstall(a) => cmd_uninstall(&c, a),
+        Cmd::Freeze(a) => cmd_freeze(&c, a),
+        Cmd::Inspect(a) => cmd_inspect(&c, a),
+        Cmd::List(a) => cmd_list(&c, a),
+        Cmd::Show(a) => cmd_show(&c, a),
+        Cmd::Check(_) => cmd_check(&c),
+        Cmd::Config(a) => cmd_config(&c, a),
+        Cmd::Search(a) => cmd_search(&c, a),
+        Cmd::Cache(a) => cmd_cache(&c, a),
+        Cmd::Index(a) => cmd_index(&c, a),
+        Cmd::Wheel(a) => cmd_wheel(&c, a),
+        Cmd::Hash(a) => cmd_hash(a),
+        Cmd::Completion(a) => cmd_completion(a),
+        Cmd::Debug(a) => cmd_debug(&c, a),
+        Cmd::Help(a) => cmd_help(a),
+    }
+}
+
+// ---------------- install ----------------
+
+/// 一条待安装/待产出的记录
+struct Plan {
+    name: String,
+    display: String,
+    version: String,
+    whl: Option<PathBuf>,
+    url: Option<String>,
+    hash: Option<String>,
+    requested: bool,
+    direct: bool,
+}
+
+fn make_resolver<'a>(e: &'a Env, inst: &[InstalledDist], opts: ResolveOptions) -> Resolver<'a> {
+    let mut m: HashMap<String, String> = HashMap::new();
+    let mut r: HashMap<String, Vec<String>> = HashMap::new();
+    for d in inst {
+        m.insert(d.name.clone(), d.version.clone());
+        r.insert(d.name.clone(), d.metadata.requires_dist.clone());
+    }
+    Resolver {
+        client: &e.client,
+        tags: &e.tags,
+        info: &e.info,
+        installed: m,
+        installed_reqs: r,
+        opts,
+        env: MarkerEnv::for_interp(&e.info),
+    }
+}
+
+/// 解析失败时，把「完全没有候选」的包按 pip 的两行错误报出来
+fn resolve_fail(resv: &Resolver<'_>, pending: &[Requirement], err: RipError) -> RipError {
+    let mut miss: Vec<String> = Vec::new();
+    for rq in pending {
+        let nm = if rq.name.is_empty() {
+            rq.canonical_name.clone()
+        } else {
+            rq.name.clone()
+        };
+        if resv.versions(&rq.canonical_name).map(|v| v.is_empty()).unwrap_or(true) {
+            miss.push(nm);
+        }
+    }
+    if miss.is_empty() {
+        return err;
+    }
+    let mut m = String::new();
+    for nm in miss {
+        m.push_str(&format!(
+            "ERROR: Could not find a version that satisfies the requirement {nm} (from versions: none)\n"
+        ));
+        m.push_str(&format!("ERROR: No matching distribution found for {nm}\n"));
+    }
+    RipError::Msg(m.trim_end().to_string())
+}
+
+/// 读取 -r 文件：路径进 locs，-e 进 edit，其余作为需求
+fn read_req_file(
+    f: &Path,
+    roots: &mut Vec<Requirement>,
+    locs: &mut Vec<Local>,
+    edit: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let text = read_text(f)?;
+    for raw in text.lines() {
+        let l = strip_line(raw);
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("-e ").or_else(|| l.strip_prefix("--editable ")) {
+            edit.push(PathBuf::from(rest.trim()));
+            continue;
+        }
+        if l.starts_with('-') {
+            continue;
+        }
+        if let Some(lo) = classify(&l) {
+            locs.push(lo);
+            continue;
+        }
+        if let Some(rq) = pep508::parse_req_line(&l)? {
+            roots.push(rq);
+        }
+    }
+    Ok(())
+}
+
+/// 约束文件：只对同名需求追加版本条件，不安装
+fn apply_constraints(files: &[PathBuf], roots: &mut [Requirement]) -> Result<()> {
+    let mut cons: Vec<Requirement> = Vec::new();
+    for f in files {
+        let text = read_text(f)?;
+        for raw in text.lines() {
+            let l = strip_line(raw);
+            if l.is_empty() || l.starts_with('-') {
+                continue;
+            }
+            if let Some(rq) = pep508::parse_req_line(&l)? {
+                cons.push(rq);
+            }
+        }
+    }
+    for rq in roots.iter_mut() {
+        for cn in &cons {
+            if cn.canonical_name == rq.canonical_name {
+                for sp in &cn.specifier.specs {
+                    rq.specifier.specs.push(sp.clone());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 收集命令行 + requirements 文件里的输入
+fn collect_inputs(
+    packages: &[String],
+    req_files: &[PathBuf],
+    cons_files: &[PathBuf],
+) -> Result<(Vec<Requirement>, Vec<Local>, Vec<PathBuf>)> {
+    let mut roots: Vec<Requirement> = Vec::new();
+    let mut locs: Vec<Local> = Vec::new();
+    let mut edit: Vec<PathBuf> = Vec::new();
+    for p in packages {
+        match classify(p) {
+            Some(lo) => locs.push(lo),
+            None => roots.push(parse_name(p)?),
+        }
+    }
+    for f in req_files {
+        read_req_file(f, &mut roots, &mut locs, &mut edit)?;
+    }
+    if !cons_files.is_empty() {
+        apply_constraints(cons_files, &mut roots)?;
+    }
+    for p in &edit {
+        locs.push(Local::Dir(p.clone()));
+    }
+    Ok((roots, locs, edit))
+}
+
+/// 本地项目（目录或 sdist）-> wheel
+fn build_local(e: &Env, p: &Path, no_iso: bool) -> Result<PathBuf> {
+    eprintln!("  Building wheel for {} (pyproject.toml)", p.display());
+    let opts = BuildOpts {
+        no_isolation: no_iso,
+        quiet: e.o.quiet,
+        extra_requires: Vec::new(),
+    };
+    if p.is_dir() {
+        let (_g, zip) = zip_dir(p)?;
+        sdist::build_wheel_ex(&zip, &e.info, &e.cache.wheel_dir(), &opts)
+    } else {
+        sdist::build_wheel_ex(p, &e.info, &e.cache.wheel_dir(), &opts)
+    }
+}
+
+/// 下载/构建出 wheel；dry=true 时只打印不落盘
+fn materialize(e: &Env, lnk: &FileLink, dry: bool, no_iso: bool) -> Result<Option<PathBuf>> {
+    if dry {
+        eprintln!("  Downloading {}", size_of(lnk));
+        return Ok(None);
+    }
+    if lnk.is_sdist() {
+        let arc = e.client.download(lnk, &e.cache.http_dir())?;
+        return Ok(Some(build_local(e, &arc, no_iso)?));
+    }
+    if e.cache.has_wheel(&lnk.filename) {
+        eprintln!("  Using cached {}", lnk.filename);
+    }
+    Ok(Some(e.client.download(lnk, &e.cache.wheel_dir())?))
+}
+
+/// 解析结果 + 本地输入 -> 待处理清单
+fn build_plans(
+    e: &Env,
+    dists: &[ResolvedDist],
+    locs: &[Local],
+    no_iso: bool,
+    dry: bool,
+) -> Result<Vec<Plan>> {
+    let mut plans: Vec<Plan> = Vec::new();
+    for rd in dists {
+        if let Some(ver) = &rd.already_satisfied {
+            if rd.requested {
+                note(
+                    &e.o,
+                    &format!("Requirement already satisfied: {} ({})", rd.display_name, ver),
+                );
+            }
+            continue;
+        }
+        eprintln!("Collecting {}", rd.display_name);
+        let mut whl = rd.local_path.clone();
+        let mut hash: Option<String> = None;
+        if whl.is_none() {
+            if let Some(lnk) = &rd.link {
+                hash = lnk
+                    .hashes
+                    .iter()
+                    .find(|(a, _)| a.eq_ignore_ascii_case("sha256"))
+                    .map(|(_, v)| format!("sha256={v}"));
+                whl = materialize(e, lnk, dry, no_iso)?;
+            }
+        }
+        if let Some(w) = &whl {
+            let fname = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            if !wheel_ok(&e.tags, &fname) {
+                return Err(RipError::msg(format!(
+                    "ERROR: {fname} is not a supported wheel on this platform."
+                )));
+            }
+        }
+        plans.push(Plan {
+            name: rd.name.clone(),
+            display: rd.display_name.clone(),
+            version: rd.version.clone(),
+            whl,
+            url: rd.link.as_ref().map(|l| l.url.clone()),
+            hash,
+            requested: rd.requested,
+            direct: rd.direct_url.is_some(),
+        });
+    }
+    for lo in locs {
+        match lo {
+            Local::Wheel(p) => {
+                let fname = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let (nm, disp, ver) = whl_nv(&fname);
+                eprintln!("Processing {}", p.display());
+                if !wheel_ok(&e.tags, &fname) {
+                    return Err(RipError::msg(format!(
+                        "ERROR: {fname} is not a supported wheel on this platform."
+                    )));
+                }
+                plans.push(Plan {
+                    name: nm,
+                    display: disp,
+                    version: ver,
+                    whl: Some(p.clone()),
+                    url: path_url(p),
+                    hash: sha256_of(p).map(|h| format!("sha256={h}")),
+                    requested: true,
+                    direct: true,
+                });
+            }
+            Local::WheelUrl(lnk) => {
+                let (nm, disp, ver) = whl_nv(&lnk.filename);
+                eprintln!("Collecting {}", lnk.filename);
+                let whl = materialize(e, lnk, dry, no_iso)?;
+                plans.push(Plan {
+                    name: nm,
+                    display: disp,
+                    version: ver,
+                    whl,
+                    url: Some(lnk.url.clone()),
+                    hash: None,
+                    requested: true,
+                    direct: true,
+                });
+            }
+            Local::Sdist(p) => {
+                let fname = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let (nm, ver) =
+                    resolver::sdist_parts(&fname).unwrap_or_else(|| (fname.clone(), String::new()));
+                eprintln!("Processing {}", p.display());
+                let whl = if dry {
+                    eprintln!("  Building wheel for {nm} (pyproject.toml)");
+                    None
+                } else {
+                    Some(build_local(e, p, no_iso)?)
+                };
+                plans.push(Plan {
+                    name: metadata::canonicalize_name(&nm),
+                    display: nm,
+                    version: ver,
+                    whl,
+                    url: path_url(p),
+                    hash: sha256_of(p).map(|h| format!("sha256={h}")),
+                    requested: true,
+                    direct: true,
+                });
+            }
+            Local::Dir(p) => {
+                let disp = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                eprintln!("Processing {}", p.display());
+                let whl = if dry {
+                    eprintln!("  Building wheel for {disp} (pyproject.toml)");
+                    None
+                } else {
+                    Some(build_local(e, p, no_iso)?)
+                };
+                let (nm, disp, ver) = match &whl {
+                    Some(w) => {
+                        let f = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        whl_nv(&f)
+                    }
+                    None => (metadata::canonicalize_name(&disp), disp, String::new()),
+                };
+                plans.push(Plan {
+                    name: nm,
+                    display: disp,
+                    version: ver,
+                    whl,
+                    url: path_url(p),
+                    hash: None,
+                    requested: true,
+                    direct: true,
+                });
+            }
+        }
+    }
+    Ok(plans)
+}
+
+fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
+    let e = boot(c, &a.idx)?;
+    let tgt = a.target.clone();
+    let prefix = a
+        .prefix
+        .clone()
+        .or_else(|| a.root.as_ref().map(|r| root_prefix(r, &e.info.prefix)));
+    let ipaths = installed_paths(&e.info, tgt.as_deref(), a.user)?;
+    let inst = metadata::list_installed(&ipaths)?;
+    let (roots, locs, edit) = collect_inputs(&a.packages, &a.requirements, &a.constraints)?;
+    if !edit.is_empty() {
+        warn("editable installs are built as regular wheels");
+    }
+
+    if a.require_hashes {
+        let mut bad: Vec<String> = Vec::new();
+        for rq in &roots {
+            if !rq.specifier.to_string().contains("==") {
+                bad.push(req_head(rq));
+            }
+        }
+        if !bad.is_empty() {
+            let mut m = String::from(
+                "ERROR: In --require-hashes mode, all requirements must have their versions pinned with ==. These do not:",
+            );
+            for b in bad {
+                m.push_str(&format!("\n    {b}"));
+            }
+            return Err(RipError::Msg(m));
+        }
+    }
+
+    // 已满足的 root 先报掉，不进解析
+    let mut pending: Vec<Requirement> = Vec::new();
+    for rq in roots {
+        if rq.marker.as_ref().map(|m| !m.evaluate(&e.menv)).unwrap_or(false) {
+            continue;
+        }
+        if !a.ignore_installed && !a.force_reinstall && !a.upgrade {
+            if let Some(d) = inst.iter().find(|d| d.name == rq.canonical_name) {
+                if satisfied(&rq, &d.version) {
+                    note(
+                        &e.o,
+                        &format!(
+                            "Requirement already satisfied: {} in {} ({})",
+                            req_head(&rq),
+                            dist_dir(d),
+                            d.version
+                        ),
+                    );
+                    continue;
+                }
+            }
+        }
+        pending.push(rq);
+    }
+
+    let opts = ResolveOptions {
+        upgrade: a.upgrade,
+        pre: a.pre,
+        no_deps: a.no_deps,
+        ignore_installed: a.ignore_installed,
+        only_binary: e.o.only_binary.clone(),
+        no_binary: e.o.no_binary.clone(),
+        quiet: e.o.quiet,
+    };
+    let resv = make_resolver(&e, &inst, opts);
+    let dists = match resv.resolve(&pending) {
+        Ok(d) => d,
+        Err(err) => return Err(resolve_fail(&resv, &pending, err)),
+    };
+    let plans = build_plans(&e, &dists, &locs, a.no_build_isolation, a.dry_run)?;
+
+    if a.dry_run {
+        if !plans.is_empty() {
+            let names: Vec<String> = plans
+                .iter()
+                .map(|p| format!("{}-{}", p.display, p.version))
+                .collect();
+            eprintln!("Would install {}", names.join(" "));
+        }
+        if let Some(rp) = &a.report {
+            write_report(rp, &plans, &e.info)?;
+        }
+        return Ok(0);
+    }
+    if plans.is_empty() {
+        return Ok(0);
+    }
+
+    let names: Vec<String> = plans.iter().map(|p| p.display.clone()).collect();
+    note(&e.o, &wrap_names("Installing collected packages: ", &names));
+
+    let sch = scheme_for(&e.info, tgt.as_deref(), a.user, prefix.as_deref())?;
+    let mut io = InstallOptions::default();
+    io.upgrade = a.upgrade;
+    io.force_reinstall = a.force_reinstall;
+    io.ignore_installed = a.ignore_installed;
+    io.compile = !a.no_compile;
+    io.quiet = e.o.quiet;
+    io.verbose = e.o.verbose;
+    io.no_warn_script_location = a.no_warn_script_location;
+    io.no_warn_script_location_alt = a.no_warn_script_location;
+    let ins = Installer::new(&e.info, &e.tags, sch, io);
+
+    let mut done: Vec<String> = Vec::new();
+    for p in &plans {
+        let w = match &p.whl {
+            Some(w) => w.clone(),
+            None => continue,
+        };
+        // 升级/覆盖安装：先卸旧版本，再装
+        if !a.ignore_installed {
+            if let Some(old) = metadata::find_installed(&p.name, &ipaths)? {
+                let same = old.version == p.version;
+                if a.force_reinstall || !same {
+                    note(
+                        &e.o,
+                        &format!("Found existing installation: {} {}", old.display_name, old.version),
+                    );
+                    note(
+                        &e.o,
+                        &format!("    Uninstalling {}-{}:", old.display_name, old.version),
+                    );
+                    ins.uninstall(&old, false)?;
+                    note(
+                        &e.o,
+                        &format!(
+                            "      Successfully uninstalled {}-{}",
+                            old.display_name, old.version
+                        ),
+                    );
+                }
+            }
+        }
+        let durl = if p.direct { p.url.clone() } else { None };
+        ins.install_wheel(&w, p.requested, durl.as_deref())?;
+        done.push(format!("{}-{}", p.display, p.version));
+    }
+    if !done.is_empty() {
+        note(&e.o, &format!("Successfully installed {}", done.join(" ")));
+    }
+    if let Some(rp) = &a.report {
+        write_report(rp, &plans, &e.info)?;
+    }
+    Ok(0)
+}
+
+/// --root DIR：把解释器 prefix 相对挂到 root 下
+fn root_prefix(root: &Path, prefix: &str) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for c in Path::new(prefix).components() {
+        if let Component::Normal(x) = c {
+            rel.push(x);
+        }
+    }
+    root.join(rel)
+}
+
+fn meta_obj(m: &metadata::CoreMetadata) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    for (k, v) in &m.headers {
+        o.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    if o.is_empty() {
+        let mv = if m.metadata_version.is_empty() {
+            "2.1".to_string()
+        } else {
+            m.metadata_version.clone()
+        };
+        o.insert("Metadata-Version".into(), serde_json::json!(mv));
+        o.insert("Name".into(), serde_json::json!(m.name));
+        o.insert("Version".into(), serde_json::json!(m.version));
+        if let Some(s) = &m.summary {
+            o.insert("Summary".into(), serde_json::json!(s));
+        }
+    }
+    serde_json::Value::Object(o)
+}
+
+fn empty_obj() -> serde_json::Value {
+    serde_json::Value::Object(serde_json::Map::new())
+}
+
+fn write_report(path: &Path, plans: &[Plan], info: &InterpInfo) -> Result<()> {
+    let mut install: Vec<serde_json::Value> = Vec::new();
+    for p in plans {
+        let mut di = serde_json::Map::new();
+        if let Some(u) = &p.url {
+            di.insert("url".into(), serde_json::json!(u));
+        }
+        if let Some(h) = &p.hash {
+            let mut ai = serde_json::Map::new();
+            ai.insert("hash".into(), serde_json::json!(h));
+            di.insert("archive_info".into(), serde_json::Value::Object(ai));
+        }
+        let md = match &p.whl {
+            Some(w) => match metadata::read_metadata_from_wheel(w) {
+                Ok((m, _)) => meta_obj(&m),
+                Err(_) => empty_obj(),
+            },
+            None => empty_obj(),
+        };
+        install.push(serde_json::json!({
+            "download_info": serde_json::Value::Object(di),
+            "is_direct": p.direct,
+            "is_yanked": false,
+            "requested": p.requested,
+            "metadata": md,
+        }));
+    }
+    let doc = serde_json::json!({
+        "version": "1",
+        "pip_version": format!("rip {VER}"),
+        "install": install,
+        "environment": {
+            "implementation_name": info.implementation,
+            "python_version": info.version,
+            "sys_platform": info.sys_platform,
+            "platform_machine": info.machine,
+        },
+    });
+    let txt = serde_json::to_string_pretty(&doc)?;
+    if path == Path::new("-") {
+        println!("{txt}");
+    } else {
+        std::fs::write(path, txt)
+            .map_err(|e| fail(format!("Could not write {}: {e}", path.display())))?;
+    }
+    Ok(())
+}
+
+// ---------------- download / wheel ----------------
+
+fn ignored_flags(a: &DownloadArgs) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if a.platform.is_some() {
+        v.push("--platform");
+    }
+    if a.python_version.is_some() {
+        v.push("--python-version");
+    }
+    if a.implementation.is_some() {
+        v.push("--implementation");
+    }
+    if a.abi.is_some() {
+        v.push("--abi");
+    }
+    v
+}
+
+fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
+    let e = boot(c, &a.idx)?;
+    for f in ignored_flags(a) {
+        warn(&format!(
+            "{f} ignored (cross-platform download is not supported)"
+        ));
+    }
+    let ipaths = installed_paths(&e.info, None, false)?;
+    let inst = metadata::list_installed(&ipaths)?;
+    let (roots, locs, _edit) = collect_inputs(&a.packages, &a.requirements, &a.constraints)?;
+    let opts = ResolveOptions {
+        upgrade: a.upgrade,
+        pre: a.pre,
+        no_deps: a.no_deps,
+        // download 不关心本机已装版本
+        ignore_installed: true,
+        only_binary: e.o.only_binary.clone(),
+        no_binary: e.o.no_binary.clone(),
+        quiet: e.o.quiet,
+    };
+    let resv = make_resolver(&e, &inst, opts);
+    let dists = match resv.resolve(&roots) {
+        Ok(d) => d,
+        Err(err) => return Err(resolve_fail(&resv, &roots, err)),
+    };
+    std::fs::create_dir_all(&a.dest)?;
+    for rd in &dists {
+        eprintln!("Collecting {}", rd.display_name);
+        if let Some(lnk) = &rd.link {
+            if e.cache.has_wheel(&lnk.filename) {
+                eprintln!("  Using cached {}", lnk.filename);
+            }
+            let p = e.client.download(lnk, &a.dest)?;
+            println!("Saved {}", p.display());
+        }
+    }
+    for lo in &locs {
+        match lo {
+            Local::Wheel(p) | Local::Sdist(p) => {
+                let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let dst = a.dest.join(&nm);
+                std::fs::copy(p, &dst)?;
+                println!("Saved {}", dst.display());
+            }
+            Local::WheelUrl(lnk) => {
+                let p = e.client.download(lnk, &a.dest)?;
+                println!("Saved {}", p.display());
+            }
+            Local::Dir(_) => {}
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
+    let e = boot(c, &a.idx)?;
+    std::fs::create_dir_all(&a.wheel_dir)?;
+    let ipaths = installed_paths(&e.info, None, false)?;
+    let inst = metadata::list_installed(&ipaths)?;
+    let (roots, locs, _edit) = collect_inputs(&a.packages, &a.requirements, &[])?;
+    let opts = ResolveOptions {
+        pre: a.pre,
+        no_deps: a.no_deps,
+        ignore_installed: true,
+        only_binary: e.o.only_binary.clone(),
+        no_binary: e.o.no_binary.clone(),
+        quiet: e.o.quiet,
+        ..Default::default()
+    };
+    let resv = make_resolver(&e, &inst, opts);
+    let dists = match resv.resolve(&roots) {
+        Ok(d) => d,
+        Err(err) => return Err(resolve_fail(&resv, &roots, err)),
+    };
+    let mut whls: Vec<PathBuf> = Vec::new();
+    for rd in &dists {
+        eprintln!("Collecting {}", rd.display_name);
+        if let Some(w) = &rd.local_path {
+            whls.push(w.clone());
+        } else if let Some(lnk) = &rd.link {
+            if lnk.is_sdist() {
+                let arc = e.client.download(lnk, &e.cache.http_dir())?;
+                whls.push(build_local(&e, &arc, a.no_build_isolation)?);
+            } else {
+                if e.cache.has_wheel(&lnk.filename) {
+                    eprintln!("  Using cached {}", lnk.filename);
+                }
+                whls.push(e.client.download(lnk, &e.cache.wheel_dir())?);
+            }
+        }
+    }
+    for lo in &locs {
+        match lo {
+            Local::Wheel(p) => whls.push(p.clone()),
+            Local::Sdist(p) | Local::Dir(p) => whls.push(build_local(&e, p, a.no_build_isolation)?),
+            Local::WheelUrl(lnk) => {
+                if let Some(p) = materialize(&e, lnk, false, a.no_build_isolation)? {
+                    whls.push(p);
+                }
+            }
+        }
+    }
+    for w in whls {
+        let nm = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let dst = a.wheel_dir.join(&nm);
+        if w != dst {
+            std::fs::copy(&w, &dst)?;
+        }
+        println!("Saved {}", dst.display());
+    }
+    Ok(0)
+}
+
+// ---------------- uninstall ----------------
+
+fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    let ipaths = installed_paths(&e.info, None, false)?;
+    let mut names: Vec<String> = a.packages.clone();
+    for f in &a.requirements {
+        let text = read_text(f)?;
+        for raw in text.lines() {
+            let l = strip_line(raw);
+            if l.is_empty() || l.starts_with('-') {
+                continue;
+            }
+            if let Some(rq) = pep508::parse_req_line(&l)? {
+                names.push(if rq.name.is_empty() { rq.canonical_name } else { rq.name });
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(fail(
+            "You must give at least one requirement to uninstall (see \"rip help uninstall\")",
+        ));
+    }
+    let mut io = InstallOptions::default();
+    io.dry_run = a.dry_run;
+    io.quiet = e.o.quiet;
+    io.verbose = e.o.verbose;
+    io.no_warn_script_location = a.no_warn_script_location;
+    io.no_warn_script_location_alt = a.no_warn_script_location;
+    let sch = scheme_for(&e.info, None, false, None)?;
+    let ins = Installer::new(&e.info, &e.tags, sch, io);
+
+    for nm in &names {
+        match metadata::find_installed(nm, &ipaths)? {
+            None => warn(&format!("Skipping {nm} as it is not installed.")),
+            Some(d) => {
+                eprintln!("Found existing installation: {} {}", d.display_name, d.version);
+                eprintln!("    Uninstalling {}-{}:", d.display_name, d.version);
+                if a.dry_run {
+                    let files = metadata::installed_files(&d)?;
+                    eprintln!("      Would remove:");
+                    for f in files.iter().take(10) {
+                        eprintln!("        {f}");
+                    }
+                    if files.len() > 10 {
+                        eprintln!("        ... and {} more", files.len() - 10);
+                    }
+                } else {
+                    ins.uninstall(&d, false)?;
+                    eprintln!("      Successfully uninstalled {}-{}", d.display_name, d.version);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+// ---------------- freeze / list / show / check / inspect ----------------
+
+fn search_paths(a_path: &[PathBuf], info: &InterpInfo, user: bool) -> Result<Vec<PathBuf>> {
+    if a_path.is_empty() {
+        installed_paths(info, None, user)
+    } else {
+        Ok(a_path.to_vec())
+    }
+}
+
+fn cmd_freeze(c: &Cli, a: &FreezeArgs) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    let paths = search_paths(&a.path, &e.info, a.user)?;
+    let mut ds = metadata::list_installed(&paths)?;
+    if !a.requirements.is_empty() {
+        let mut keep: Vec<String> = Vec::new();
+        for f in &a.requirements {
+            let text = read_text(f)?;
+            for raw in text.lines() {
+                let l = strip_line(raw);
+                if l.is_empty() || l.starts_with('-') {
+                    continue;
+                }
+                if let Some(rq) = pep508::parse_req_line(&l)? {
+                    keep.push(rq.canonical_name);
+                }
+            }
+        }
+        ds.retain(|d| keep.contains(&d.name));
+    }
+    let fo = FreezeOptions {
+        all: a.all,
+        exclude_editable: a.exclude_editable,
+        local_only: false,
+        skip: a.skip.clone(),
+    };
+    for l in freeze_lines(&ds, &fo) {
+        println!("{l}");
+    }
+    Ok(0)
+}
+
+fn required_names(ds: &[InstalledDist]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in ds {
+        for r in &d.metadata.requires_dist {
+            if let Ok(rq) = Requirement::parse(r) {
+                if rq.marker.is_some() {
+                    continue;
+                }
+                let nm = metadata::canonicalize_name(&rq.name);
+                if !out.contains(&nm) {
+                    out.push(nm);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 索引里的最高版本（跳过 yank；--pre 未给时跳过预发布）
+fn latest_from(resv: &Resolver<'_>, name: &str, pre: bool) -> Option<Version> {
+    let vs = resv.versions(name).ok()?;
+    let mut best: Option<Version> = None;
+    for (s, yanked) in vs {
+        if yanked {
+            continue;
+        }
+        let v = match Version::parse(&s) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if !pre && v.is_prerelease() {
+            continue;
+        }
+        if best.as_ref().map(|b| v > *b).unwrap_or(true) {
+            best = Some(v);
+        }
+    }
+    best
+}
+
+fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
+    let fmt = a.format.unwrap_or(ListFormat::Columns);
+    if fmt == ListFormat::Freeze && (a.outdated || a.uptodate) {
+        return Err(fail("--format=freeze is not supported with --outdated"));
+    }
+    let e = boot(c, &IdxArgs::default())?;
+    let paths = search_paths(&a.path, &e.info, a.user)?;
+    let mut ds = metadata::list_installed(&paths)?;
+    ds.sort_by(|x, y| x.name.cmp(&y.name));
+    if a.editable {
+        ds.retain(|d| d.editable);
+    }
+    if a.exclude_editable {
+        ds.retain(|d| !d.editable);
+    }
+    if a.not_required {
+        let req = required_names(&ds);
+        ds.retain(|d| !req.contains(&d.name));
+    }
+    let mut latest: HashMap<String, String> = HashMap::new();
+    if a.outdated || a.uptodate {
+        let resv = make_resolver(
+            &e,
+            &ds,
+            ResolveOptions {
+                pre: a.pre,
+                ignore_installed: true,
+                quiet: e.o.quiet,
+                ..Default::default()
+            },
+        );
+        for d in &ds {
+            if let Some(b) = latest_from(&resv, &d.name, a.pre) {
+                latest.insert(d.name.clone(), b.to_string());
+            }
+        }
+        ds.retain(|d| {
+            let cur = Version::parse(&d.version).ok();
+            let lt = latest.get(&d.name).and_then(|s| Version::parse(s).ok());
+            match (cur, lt) {
+                (Some(c0), Some(l)) => {
+                    if a.outdated {
+                        l > c0
+                    } else {
+                        l <= c0
+                    }
+                }
+                _ => !a.outdated,
+            }
+        });
+    }
+
+    match fmt {
+        ListFormat::Freeze => {
+            for d in &ds {
+                println!("{}=={}", d.name, d.version);
+            }
+        }
+        ListFormat::Json => {
+            let mut arr: Vec<serde_json::Value> = Vec::new();
+            for d in &ds {
+                let mut o = serde_json::Map::new();
+                o.insert("name".into(), serde_json::json!(d.name));
+                o.insert("version".into(), serde_json::json!(d.version));
+                o.insert("location".into(), serde_json::json!(dist_dir(d)));
+                if d.editable {
+                    if let Some(u) = &d.direct_url {
+                        o.insert("editable_project_location".into(), serde_json::json!(u.url));
+                    }
+                }
+                arr.push(serde_json::Value::Object(o));
+            }
+            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Array(arr))?);
+        }
+        ListFormat::Columns => {
+            let editable = ds.iter().any(|d| d.editable) && !a.exclude_editable;
+            let mut headers: Vec<String> = vec!["Package".into(), "Version".into()];
+            if editable {
+                headers.push("Editable project location".into());
+            }
+            let extra = a.outdated || a.uptodate;
+            if extra {
+                headers.push("Latest".into());
+                headers.push("Type".into());
+            }
+            let mut rows: Vec<Vec<String>> = Vec::new();
+            for d in &ds {
+                let mut r: Vec<String> = vec![d.display_name.clone(), d.version.clone()];
+                if editable {
+                    r.push(if d.editable {
+                        d.direct_url.as_ref().map(|u| u.url.clone()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    });
+                }
+                if extra {
+                    r.push(latest.get(&d.name).cloned().unwrap_or_default());
+                    r.push(
+                        if d.dist_info.join("WHEEL").exists() {
+                            "wheel"
+                        } else {
+                            "sdist"
+                        }
+                        .to_string(),
+                    );
+                }
+                rows.push(r);
+            }
+            print!("{}", format_table(&headers, &rows));
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_show(c: &Cli, a: &ShowArgs) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    let paths = installed_paths(&e.info, None, false)?;
+    let mut miss: Vec<String> = Vec::new();
+    let mut found = 0usize;
+    let mut first = true;
+    for nm in &a.packages {
+        match metadata::find_installed(nm, &paths)? {
+            Some(d) => {
+                if !first {
+                    println!();
+                }
+                print!("{}", show_dist(&d, a.files, e.o.verbose > 0));
+                first = false;
+                found += 1;
+            }
+            None => miss.push(nm.clone()),
+        }
+    }
+    if !miss.is_empty() {
+        warn(&format!("Package(s) not found: {}", miss.join(", ")));
+    }
+    if found == 0 && !a.packages.is_empty() {
+        return Ok(1);
+    }
+    Ok(0)
+}
+
+fn cmd_check(c: &Cli) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    let paths = installed_paths(&e.info, None, false)?;
+    let ds = metadata::list_installed(&paths)?;
+    let issues = check_requirements(&ds);
+    if issues.is_empty() {
+        println!("No broken requirements found.");
+        return Ok(0);
+    }
+    for l in issues {
+        println!("{l}");
+    }
+    Ok(1)
+}
+
+fn marker_keys() -> [&'static str; 11] {
+    [
+        "implementation_name",
+        "implementation_version",
+        "os_name",
+        "platform_machine",
+        "platform_release",
+        "platform_system",
+        "platform_version",
+        "python_full_version",
+        "platform_python_implementation",
+        "python_version",
+        "sys_platform",
+    ]
+}
+
+fn cmd_inspect(c: &Cli, a: &InspectArgs) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    let paths = search_paths(&a.path, &e.info, a.user)?;
+    let ds = metadata::list_installed(&paths)?;
+    let mut markers = serde_json::Map::new();
+    for k in marker_keys() {
+        if let Some(v) = e.menv.get(k) {
+            markers.insert(k.to_string(), serde_json::json!(v));
+        }
+    }
+    let mut installed: Vec<serde_json::Value> = Vec::new();
+    for d in &ds {
+        let mv = if d.metadata.metadata_version.is_empty() {
+            "2.1".to_string()
+        } else {
+            d.metadata.metadata_version.clone()
+        };
+        installed.push(serde_json::json!({
+            "metadata": meta_obj(&d.metadata),
+            "metadata_version": mv,
+            "installer": d.installer.clone().unwrap_or_else(|| "rip".to_string()),
+            "requested": d.requested,
+            "direct_url": d.direct_url.as_ref().map(|u| u.url.clone()),
+        }));
+    }
+    let doc = serde_json::json!({
+        "version": "1",
+        "pip_version": format!("rip {VER}"),
+        "environment": {
+            "markers": serde_json::Value::Object(markers),
+            "python_version": e.info.version,
+            "sys_platform": e.info.sys_platform,
+            "platform_machine": e.info.machine,
+            "implementation_name": e.info.implementation,
+        },
+        "installed": installed,
+    });
+    println!("{}", serde_json::to_string_pretty(&doc)?);
+    Ok(0)
+}
+
+// ---------------- config ----------------
+
+fn global_file() -> PathBuf {
+    if cfg!(windows) {
+        std::env::var("PROGRAMDATA")
+            .map(|p| PathBuf::from(p).join("pip").join("pip.ini"))
+            .unwrap_or_else(|_| PathBuf::from("pip.ini"))
+    } else {
+        PathBuf::from("/etc/pip.conf")
+    }
+}
+
+fn site_file() -> Result<PathBuf> {
+    let exe = pyenv::find_python(None)?;
+    let info = pyenv::probe(&exe)?;
+    let p = PathBuf::from(info.prefix);
+    Ok(if cfg!(windows) {
+        p.join("pip.ini")
+    } else {
+        p.join("pip.conf")
+    })
+}
+
+fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
+    let cfg = Config::load(config_file().as_deref(), c.isolated);
+    let site = site_file().ok();
+    let explicit = config_file();
+    let target = if let Some(f) = &a.file {
+        f.clone()
+    } else if a.global_scope {
+        global_file()
+    } else if a.user {
+        config::user_config_file()
+    } else if a.site {
+        site.clone()
+            .ok_or_else(|| fail("Could not determine the site configuration file"))?
+    } else if let Some(f) = explicit {
+        f
+    } else {
+        match &site {
+            Some(p) if p.exists() => p.clone(),
+            _ => config::user_config_file(),
+        }
+    };
+
+    if a.edit {
+        return Err(fail("--edit requires an interactive editor"));
+    }
+    if let Some(v) = &a.set {
+        if v.len() < 2 {
+            return Err(fail("--set needs a KEY and a VALUE"));
+        }
+        let key = v[0].clone();
+        let val = v[1].clone();
+        let mut es = config::read_file(&target);
+        match es.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+            Some(e) => e.1 = val,
+            None => es.push((key, val)),
+        }
+        config::write_file(&target, &es)?;
+        println!("Writing to {}", target.display());
+        return Ok(0);
+    }
+    if let Some(k) = &a.unset {
+        let mut es = config::read_file(&target);
+        let before = es.len();
+        es.retain(|(k2, _)| !k2.eq_ignore_ascii_case(k));
+        if es.len() == before {
+            return Err(fail(format!("No such key - {k}")));
+        }
+        config::write_file(&target, &es)?;
+        return Ok(0);
+    }
+    if let Some(k) = &a.get {
+        return match cfg.get(k) {
+            Some(v) => {
+                println!("{v}");
+                Ok(0)
+            }
+            None => Err(fail(format!("No such key - {k}"))),
+        };
+    }
+    for (k, v, _scope) in cfg.list() {
+        println!("{k}='{v}'");
+    }
+    Ok(0)
+}
+
+// ---------------- cache ----------------
+
+fn cmd_cache(c: &Cli, a: &CacheArgs) -> Result<i32> {
+    let o = opts_of(c, &IdxArgs::default());
+    let cache = Cache::open(o.no_cache);
+    match &a.cmd {
+        CacheCmd::Dir => {
+            println!("{}", cache.dir().display());
+        }
+        CacheCmd::Info => {
+            let i = cache.info()?;
+            println!(
+                "Package index page cache location: {}",
+                cache.http_dir().display()
+            );
+            println!("Package index page cache size: {}", human(i.http_size));
+            println!("Number of HTTP files: {}", i.http_count);
+            println!(
+                "Locally built wheels location: {}",
+                cache.wheel_dir().display()
+            );
+            println!("Locally built wheels size: {}", human(i.wheels_size));
+            println!("Number of locally built wheels: {}", i.wheels_count);
+        }
+        CacheCmd::List { pattern } => {
+            for ent in cache.list()? {
+                // pip cache list 只列 wheel，http 缓存条目由 cache info 统计
+                if ent.kind != "wheel" {
+                    continue;
+                }
+                let hit = match pattern {
+                    None => true,
+                    Some(p) => pat_match(p, &ent.name),
+                };
+                if hit {
+                    println!(" - {} ({})", ent.name, human(ent.size));
+                }
+            }
+        }
+        CacheCmd::Remove { pattern } => {
+            let (n, _) = cache.remove(pattern)?;
+            println!("Files removed: {n}");
+        }
+        CacheCmd::Purge => {
+            let (n, _) = cache.purge()?;
+            println!("Files removed: {n}");
+        }
+    }
+    Ok(0)
+}
+
+/// 含 * 的简单通配匹配，否则按子串匹配
+fn pat_match(pat: &str, s: &str) -> bool {
+    if !pat.contains('*') {
+        return s.to_ascii_lowercase().contains(&pat.to_ascii_lowercase());
+    }
+    let p = pat.to_ascii_lowercase();
+    let t = s.to_ascii_lowercase();
+    let segs: Vec<&str> = p.split('*').collect();
+    let mut pos = 0usize;
+    for (i, seg) in segs.iter().enumerate() {
+        if seg.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            if !t.starts_with(seg) {
+                return false;
+            }
+            pos = seg.len();
+        } else if i == segs.len() - 1 {
+            return t[pos..].ends_with(seg);
+        } else if let Some(at) = t[pos..].find(seg) {
+            pos += at + seg.len();
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------- index / search ----------------
+
+fn cmd_index(c: &Cli, a: &IndexArgs) -> Result<i32> {
+    match &a.cmd {
+        IndexCmd::Versions(v) => {
+            let e = boot(c, &v.idx)?;
+            let resv = make_resolver(
+                &e,
+                &[],
+                ResolveOptions {
+                    pre: v.pre,
+                    ignore_installed: true,
+                    only_binary: e.o.only_binary.clone(),
+                    no_binary: e.o.no_binary.clone(),
+                    quiet: e.o.quiet,
+                    ..Default::default()
+                },
+            );
+            let mut vs = resv.versions(&v.package).unwrap_or_default();
+            if vs.is_empty() {
+                return Err(fail(format!(
+                    "No matching distribution found for {}",
+                    v.package
+                )));
+            }
+            vs.sort_by(|x, y| match (Version::parse(&x.0), Version::parse(&y.0)) {
+                (Ok(a0), Ok(b0)) => b0.cmp(&a0),
+                _ => y.0.cmp(&x.0),
+            });
+            let nm = metadata::canonicalize_name(&v.package);
+            let latest = vs
+                .iter()
+                .find(|(s, y)| {
+                    !*y && (v.pre || Version::parse(s).map(|x| !x.is_prerelease()).unwrap_or(true))
+                })
+                .map(|x| x.0.clone())
+                .unwrap_or_else(|| vs[0].0.clone());
+            let list: Vec<String> = vs.iter().map(|x| x.0.clone()).collect();
+            if v.json {
+                let doc = serde_json::json!({
+                    "name": nm,
+                    "versions": list,
+                    "latest": latest,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                println!("{nm} ({latest})");
+                println!("Available versions: {}", list.join(", "));
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// XML-RPC search 调用体
+fn xmlrpc_body(q: &str) -> String {
+    let q = xml_escape(q);
+    format!(
+        "<?xml version='1.0'?>\n<methodCall><methodName>search</methodName><params><param><value><struct>\
+<member><name>name</name><value><string>{q}</string></value></member>\
+<member><name>summary</name><value><string>{q}</string></value></member>\
+</struct></value></param></params></methodCall>"
+    )
+}
+
+/// 从错误响应里抠出服务器消息
+fn xmlrpc_message(body: &str) -> String {
+    if let Ok(re) = regex::Regex::new(r"(?s)<name>message</name>\s*<value><string>(.*?)</string>") {
+        if let Some(c) = re.captures(body) {
+            if let Some(m) = c.get(1) {
+                return m.as_str().to_string();
+            }
+        }
+    }
+    if let Some((_, m)) = xmlrpc_fault(body) {
+        return m;
+    }
+    if let Ok(re) = regex::Regex::new(r"(?s)<value><string>(.*?)</string>") {
+        if let Some(c) = re.captures(body) {
+            if let Some(m) = c.get(1) {
+                return m.as_str().to_string();
+            }
+        }
+    }
+    body.trim().to_string()
+}
+
+/// 解析 XML-RPC fault：返回 (code, message)
+fn xmlrpc_fault(body: &str) -> Option<(String, String)> {
+    if !body.contains("<fault>") {
+        return None;
+    }
+    let code = regex::Regex::new(r"<name>faultCode</name>\s*<value><(?:int|i4|string)>(-?\d+)</")
+        .ok()
+        .and_then(|re| re.captures(body))
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .unwrap_or_else(|| "1".to_string());
+    let msg = regex::Regex::new(r"(?s)<name>faultString</name>\s*<value><string>(.*?)</string>")
+        .ok()
+        .and_then(|re| re.captures(body))
+        .and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
+        .unwrap_or_else(|| xmlrpc_message(body));
+    Some((code, msg))
+}
+
+/// 打印 search 结果（每个 <struct> 一条）
+fn print_search(body: &str) {
+    let re = match regex::Regex::new(r"(?s)<name>([^<]+)</name>\s*<value><string>(.*?)</string>") {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for chunk in body.split("</struct>") {
+        let mut nm = String::new();
+        let mut ver = String::new();
+        let mut sum = String::new();
+        for c in re.captures_iter(chunk) {
+            let k = c.get(1).map(|m| m.as_str().to_string()).unwrap_or_default();
+            let v = c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default();
+            match k.as_str() {
+                "name" => nm = v,
+                "version" => ver = v,
+                "summary" => sum = v,
+                _ => {}
+            }
+        }
+        if !nm.is_empty() {
+            println!("{nm} ({ver})  - {sum}");
+        }
+    }
+}
+
+fn cmd_search(c: &Cli, a: &SearchArgs) -> Result<i32> {
+    let o = opts_of(c, &IdxArgs::default());
+    if a.query.is_empty() {
+        return Err(fail("Missing argument 'QUERY'"));
+    }
+    let base = a
+        .index
+        .clone()
+        .or_else(|| o.cfg.get("global.index-url"))
+        .unwrap_or_else(|| "https://pypi.org/simple".to_string());
+    let root = base.trim_end_matches('/').to_string();
+    let root = match root.strip_suffix("/simple") {
+        Some(r) => r.trim_end_matches('/').to_string(),
+        None => root,
+    };
+    let ep = format!("{root}/pypi");
+    let q = a.query.join(" ");
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(o.timeout))
+        .build();
+    let resp = agent
+        .post(&ep)
+        .set("Content-Type", "text/xml")
+        .set("User-Agent", &format!("rip/{VER}"))
+        .send_string(&xmlrpc_body(&q));
+    match resp {
+        Ok(r) => {
+            let txt = r.into_string().unwrap_or_default();
+            if let Some((code, msg)) = xmlrpc_fault(&txt) {
+                return Err(RipError::Msg(format!(
+                    "ERROR: XMLRPC request failed [code: {code}]\n{msg}"
+                )));
+            }
+            print_search(&txt);
+            Ok(0)
+        }
+        Err(ureq::Error::Status(code, r)) => {
+            let txt = r.into_string().unwrap_or_default();
+            let msg = xmlrpc_message(&txt);
+            Err(RipError::Msg(format!(
+                "ERROR: XMLRPC request failed [code: {code}]\n{msg}"
+            )))
+        }
+        Err(e) => Err(RipError::Http(format!("ERROR: XMLRPC request failed: {e}"))),
+    }
+}
+
+// ---------------- lock ----------------
+
+fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
+    let e = boot(c, &a.idx)?;
+    let ipaths = installed_paths(&e.info, None, false)?;
+    let inst = metadata::list_installed(&ipaths)?;
+    let (roots, _locs, _edit) = collect_inputs(&a.packages, &a.requirements, &[])?;
+    let opts = ResolveOptions {
+        pre: a.pre,
+        ignore_installed: true,
+        only_binary: e.o.only_binary.clone(),
+        no_binary: e.o.no_binary.clone(),
+        quiet: e.o.quiet,
+        ..Default::default()
+    };
+    let resv = make_resolver(&e, &inst, opts);
+    let dists = match resv.resolve(&roots) {
+        Ok(d) => d,
+        Err(err) => return Err(resolve_fail(&resv, &roots, err)),
+    };
+    let mut s = String::from("lock-version = \"1.0\"\ncreated-by = \"rip\"\n");
+    for rd in &dists {
+        s.push_str(&format!(
+            "\n[[packages]]\nname = \"{}\"\nversion = \"{}\"\n",
+            rd.name, rd.version
+        ));
+        if let Some(lnk) = &rd.link {
+            if lnk.is_wheel() {
+                s.push_str(&format!(
+                    "\n[[packages.wheels]]\nname = \"{}\"\nurl = \"{}\"\n",
+                    lnk.filename, lnk.url
+                ));
+                if let Some((alg, hx)) = lnk.hashes.first() {
+                    s.push_str(&format!("hashes = {{{alg} = \"{hx}\"}}\n"));
+                }
+            }
+        }
+    }
+    std::fs::write(&a.output, s)
+        .map_err(|e| fail(format!("Could not write {}: {e}", a.output.display())))?;
+    println!("Wrote {}", a.output.display());
+    Ok(0)
+}
+
+// ---------------- hash ----------------
+
+fn hash_file(p: &Path, algs: &[String]) -> Result<Vec<(String, String)>> {
+    use sha2::{Digest, Sha256, Sha384, Sha512};
+    let data = std::fs::read(p).map_err(|e| fail(format!("Could not read {}: {e}", p.display())))?;
+    let mut out = Vec::new();
+    for a in algs {
+        let hx = match a.as_str() {
+            "sha256" => hex::encode(Sha256::digest(&data)),
+            "sha384" => hex::encode(Sha384::digest(&data)),
+            "sha512" => hex::encode(Sha512::digest(&data)),
+            _ => return Err(fail(format!("unsupported hash algorithm: {a}"))),
+        };
+        out.push((a.clone(), hx));
+    }
+    Ok(out)
+}
+
+fn hash_pair(hs: &[(String, String)]) -> String {
+    hs.iter()
+        .map(|(a, h)| format!("--hash={a}:{h}"))
+        .collect::<Vec<_>>()
+        .join("  ")
+}
+
+fn cmd_hash(a: &HashArgs) -> Result<i32> {
+    let algs: Vec<String> = if a.algorithm.is_empty() {
+        vec!["sha256".to_string()]
+    } else {
+        a.algorithm.iter().map(|s| s.to_ascii_lowercase()).collect()
+    };
+    for al in &algs {
+        if !matches!(al.as_str(), "sha256" | "sha384" | "sha512") {
+            return Err(fail(format!("unsupported hash algorithm: {al}")));
+        }
+    }
+    for f in &a.files {
+        let hs = hash_file(f, &algs)?;
+        println!("{}:", f.display());
+        println!("{}", hash_pair(&hs));
+    }
+    for rf in &a.requirements {
+        let text = read_text(rf)?;
+        for raw in text.lines() {
+            let l = strip_line(raw);
+            if l.is_empty() || l.starts_with('-') {
+                continue;
+            }
+            match req_file_of(&l) {
+                Some(p) => {
+                    let hs = hash_file(&p, &algs)?;
+                    println!("{l}  {}", hash_pair(&hs));
+                }
+                None => warn(&format!("no local file for '{l}'")),
+            }
+        }
+    }
+    Ok(0)
+}
+
+// ---------------- completion / debug / help ----------------
+
+fn ps_script() -> String {
+    let items: Vec<String> = CMDS.iter().map(|c| format!("'{c}'")).collect();
+    format!(
+        "Register-ArgumentCompleter -Native -CommandName rip -ScriptBlock {{\n    param($wordToComplete, $commandAst, $cursorPosition)\n    {}\n        | Where-Object {{ $_ -like \"$wordToComplete*\" }}\n        | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n",
+        items.join(",")
+    )
+}
+
+fn completion_text(a: &CompletionArgs) -> String {
+    let names = CMDS.join(" ");
+    if a.zsh {
+        format!("#compdef rip\n_arguments '1: :({names})'\n")
+    } else if a.fish {
+        format!("complete -c rip -f -a \"{names}\"\n")
+    } else if a.powershell {
+        ps_script()
+    } else {
+        format!("complete -W \"{names}\" rip\n")
+    }
+}
+
+fn cmd_completion(a: &CompletionArgs) -> Result<i32> {
+    print!("{}", completion_text(a));
+    Ok(0)
+}
+
+fn cmd_debug(c: &Cli, a: &DebugArgs) -> Result<i32> {
+    let e = boot(c, &IdxArgs::default())?;
+    // --platform/--python-version/--implementation/--abi 接受并忽略
+    let _ = (&a.platform, &a.python_version, &a.implementation, &a.abi);
+    println!("rip version: {VER}");
+    println!("Python version: {} ({})", e.info.version, e.info.sys_platform);
+    println!("sys.executable: {}", e.info.executable);
+    println!("sys.platform: {}", e.info.sys_platform);
+    println!("sys.implementation:");
+    println!("  name: {}", e.info.implementation);
+    println!("platform.machine: {}", e.info.machine);
+    println!("site-packages: {}", e.info.purelib);
+    println!("platform: {}", e.info.platform);
+    println!("soabi: {}", e.info.soabi.clone().unwrap_or_default());
+    println!("ext_suffix: {}", e.info.ext_suffix);
+    println!("in_venv: {}", e.info.in_venv);
+    let top: Vec<String> = e.tags.ranked().iter().take(10).map(|t| t.as_str()).collect();
+    println!("supported tags (top 10): {}", top.join(", "));
+    if a.list_installed {
+        println!("--- installed ---");
+        let paths = installed_paths(&e.info, None, false)?;
+        let mut ds = metadata::list_installed(&paths)?;
+        ds.sort_by(|x, y| x.name.cmp(&y.name));
+        for d in ds {
+            println!("{} {}", d.name, d.version);
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_help(a: &HelpArgs) -> Result<i32> {
+    let mut cmd = Cli::command();
+    match &a.command {
+        None => {
+            cmd.print_help().map_err(RipError::Io)?;
+            println!();
+        }
+        Some(n) => match cmd.find_subcommand_mut(n) {
+            Some(sc) => {
+                sc.print_help().map_err(RipError::Io)?;
+                println!();
+            }
+            None => return Err(fail(format!("unknown command \"{n}\""))),
+        },
+    }
+    Ok(0)
+}
+
+// ---------------- 测试 ----------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn human_units() {
+        assert_eq!(human(0), "0 bytes");
+        assert_eq!(human(999), "999 bytes");
+        assert_eq!(human(1000), "1.0 kB");
+        assert_eq!(human(6000), "6.0 kB");
+        assert_eq!(human(11_000), "11 kB");
+        assert_eq!(human(1_500_000), "1.5 MB");
+    }
+
+    #[test]
+    fn wrap_long_list() {
+        let names: Vec<String> = (0..8).map(|i| format!("package-number-{i}")).collect();
+        let s = wrap_names("Installing collected packages: ", &names);
+        let lines: Vec<&str> = s.split('\n').collect();
+        assert!(lines.len() > 1);
+        assert!(lines[0].chars().count() <= 71);
+        assert!(lines[1].starts_with("    "));
+    }
+
+    #[test]
+    fn wheel_name_and_tag() {
+        let (nm, disp, ver) = whl_nv("six-1.16.0-py2.py3-none-any.whl");
+        assert_eq!(nm, "six");
+        assert_eq!(disp, "six");
+        assert_eq!(ver, "1.16.0");
+        assert_eq!(
+            tag_of_wheel("six-1.16.0-py2.py3-none-any.whl").unwrap(),
+            "py2.py3-none-any"
+        );
+        assert_eq!(tag_of_wheel("six-1.16.0.tar.gz"), None);
+    }
+
+    #[test]
+    fn ctrl_split() {
+        let v = vec!["a,b".to_string(), ":all:".to_string(), "".to_string()];
+        assert_eq!(split_ctrl(&v), vec!["a", "b", ":all:"]);
+    }
+
+    #[test]
+    fn glob_pattern() {
+        assert!(pat_match("six-*", "six-1.16.0-py3-none-any.whl"));
+        assert!(pat_match("six", "six-1.16.0-py3-none-any.whl"));
+        assert!(!pat_match("pytest*", "six-1.16.0-py3-none-any.whl"));
+        assert!(pat_match("*none-any.whl", "six-1.16.0-py3-none-any.whl"));
+    }
+
+    #[test]
+    fn sha256_of_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("abc.bin");
+        std::fs::write(&p, b"abc").unwrap();
+        let hs = hash_file(&p, &["sha256".to_string()]).unwrap();
+        assert_eq!(
+            hs[0].1,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(hash_file(&p, &["md5".to_string()]).is_err());
+    }
+
+    #[test]
+    fn xmlrpc_request_shape() {
+        let b = xmlrpc_body("six & co");
+        assert!(b.contains("<methodName>search</methodName>"));
+        assert!(b.contains("six &amp; co"));
+        assert_eq!(
+            xmlrpc_message("<value><string>bad thing</string></value>"),
+            "bad thing"
+        );
+    }
+
+    #[test]
+    fn xmlrpc_fault_parsed() {
+        let body = "<?xml version='1.0'?><methodResponse><fault><value><struct>\
+<member><name>faultCode</name><value><int>-32500</int></value></member>\
+<member><name>faultString</name><value><string>disabled</string></value></member>\
+</struct></value></fault></methodResponse>";
+        let (c, m) = xmlrpc_fault(body).unwrap();
+        assert_eq!(c, "-32500");
+        assert_eq!(m, "disabled");
+        assert!(xmlrpc_fault("<methodResponse></methodResponse>").is_none());
+    }
+
+    #[test]
+    fn completion_lists_all_commands() {
+        let t = completion_text(&CompletionArgs {
+            bash: false,
+            zsh: false,
+            fish: false,
+            powershell: false,
+        });
+        for c in CMDS {
+            assert!(t.contains(c), "missing {c}");
+        }
+        let z = completion_text(&CompletionArgs {
+            bash: false,
+            zsh: true,
+            fish: false,
+            powershell: false,
+        });
+        assert!(z.starts_with("#compdef rip"));
+        let p = completion_text(&CompletionArgs {
+            bash: false,
+            zsh: false,
+            fish: false,
+            powershell: true,
+        });
+        assert!(p.contains("Register-ArgumentCompleter"));
+    }
+}

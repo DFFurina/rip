@@ -317,6 +317,20 @@ fn gui_py(py: &str) -> String {
     }
 }
 
+/// 是否是 extras 守卫的依赖（pip 的 show 会把这些从 Requires 里剔掉）
+fn is_extra_req(r: &str) -> bool {
+    if let Ok(req) = Requirement::parse(r) {
+        if let Some(m) = &req.marker {
+            return m.to_string().contains("extra");
+        }
+        return false;
+    }
+    match r.split_once(';') {
+        Some((_, mk)) => mk.contains("extra"),
+        None => false,
+    }
+}
+
 /// 依赖名，解析失败时手工截断
 fn req_name(r: &str) -> Option<String> {
     if let Ok(req) = Requirement::parse(r) {
@@ -766,6 +780,9 @@ pub struct FreezeOptions {
     pub skip: Vec<String>,
 }
 
+/// freeze 默认跳过的包（pip 的 --all 语义）
+const FREEZE_SKIP: [&str; 4] = ["pip", "setuptools", "distribute", "wheel"];
+
 /// freeze 行：按 canonical name 排序，editable 写 -e
 pub fn freeze_lines(dists: &[InstalledDist], opts: &FreezeOptions) -> Vec<String> {
     let skip: HashSet<String> = opts
@@ -776,8 +793,11 @@ pub fn freeze_lines(dists: &[InstalledDist], opts: &FreezeOptions) -> Vec<String
     let mut v: Vec<&InstalledDist> = dists
         .iter()
         .filter(|d| {
-            !skip.contains(&metadata::canonicalize_name(&d.display_name))
-                && !skip.contains(&metadata::canonicalize_name(&d.name))
+            let cn = metadata::canonicalize_name(&d.display_name);
+            if !opts.all && FREEZE_SKIP.contains(&cn.as_str()) {
+                return false;
+            }
+            !skip.contains(&cn) && !skip.contains(&metadata::canonicalize_name(&d.name))
         })
         .collect();
     v.sort_by_key(|d| metadata::canonicalize_name(&d.display_name));
@@ -878,7 +898,12 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
     ));
     s.push_str(&format!("License: {}\n", m.license.clone().unwrap_or_default()));
     s.push_str(&format!("Location: {}\n", loc.display()));
-    let mut reqs: Vec<String> = m.requires_dist.iter().filter_map(|r| req_name(r)).collect();
+    let mut reqs: Vec<String> = m
+        .requires_dist
+        .iter()
+        .filter(|r| !is_extra_req(r))
+        .filter_map(|r| req_name(r))
+        .collect();
     reqs.sort();
     reqs.dedup();
     s.push_str(&format!("Requires: {}\n", reqs.join(", ")));
@@ -893,6 +918,7 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
         if o.metadata
             .requires_dist
             .iter()
+            .filter(|r| !is_extra_req(r))
             .any(|r| req_name(r).map(|n| metadata::canonicalize_name(&n) == me).unwrap_or(false))
         {
             rb.push(o.display_name.clone());
@@ -920,7 +946,7 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
     s
 }
 
-/// 等宽表格（自动列宽，两空格分隔，左对齐）
+/// 等宽表格（自动列宽，单空格分隔 + 下划线行，对齐 pip list 的输出）
 pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
     let n = headers.len();
     let mut w: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
@@ -940,7 +966,7 @@ pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
         let mut s = String::new();
         for i in 0..n {
             if i > 0 {
-                s.push_str("  ");
+                s.push(' ');
             }
             let c = cells.get(i).copied().unwrap_or(&blank);
             s.push_str(c);
@@ -953,6 +979,18 @@ pub fn format_table(headers: &[String], rows: &[Vec<String>]) -> String {
         s
     };
     out.push_str(&line(headers.iter().collect()));
+    out.push('\n');
+    // 分隔线：每列按列宽补 '-'
+    let mut d = String::new();
+    for i in 0..n {
+        if i > 0 {
+            d.push(' ');
+        }
+        for _ in 0..w[i] {
+            d.push('-');
+        }
+    }
+    out.push_str(&d);
     out.push('\n');
     for r in rows {
         out.push_str(&line(r.iter().collect()));
@@ -1033,7 +1071,10 @@ mod tests {
             vec!["包".to_string(), "1.0".to_string()],
         ];
         let t = format_table(&h, &rows);
-        assert_eq!(t, "Name      Version\nrequests  2.31.0\n包         1.0\n");
+        assert_eq!(
+            t,
+            "Name     Version\n-------- -------\nrequests 2.31.0\n包        1.0\n"
+        );
     }
 
     #[test]
