@@ -152,7 +152,7 @@ function Invoke-OneCase {
 
     $r = @{
         name = $name; status = 'FAIL'; ms = 0; cmd = ''; expect = ''; reason = ''
-        tags = @($c.tags); rc = $null; output = ''; tail = ''
+        tags = @($c.tags); rc = $null; output = ''
     }
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
@@ -201,7 +201,6 @@ function Invoke-OneCase {
 
             $all = ($pr.out + "`n" + $pr.err)
             $r.output = Trunc $all 40
-            $r.tail = Trunc $all 12
 
             # skip_match 命中即 SKIP（例如 PyPI 返回 403）
             foreach ($p in $c.skip_match) {
@@ -323,7 +322,7 @@ try {
     foreach ($c in $cases) {
         if ($Filter -and ($c.name -notmatch $Filter)) { continue }
         if ($SkipNet -and ($c.tags -contains 'net')) {
-            $r = @{ name = $c.name; status = 'SKIP'; ms = 0; cmd = ''; expect = ''; reason = 'skip net (-SkipNet)'; tags = @($c.tags); rc = $null; output = ''; tail = '' }
+            $r = @{ name = $c.name; status = 'SKIP'; ms = 0; cmd = ''; expect = ''; reason = 'skip net (-SkipNet)'; tags = @($c.tags); rc = $null; output = '' }
         }
         else {
             $r = Invoke-OneCase -c $c -exePath $script:useRip

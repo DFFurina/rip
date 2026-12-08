@@ -544,7 +544,7 @@ impl<'a> Installer<'a> {
         };
         let reinstalled = lib.join(&di).exists();
         // 先规划落地位置并校验路径
-        let mut plan: Vec<(usize, PathBuf, bool)> = Vec::new();
+        let mut plan: Vec<(usize, PathBuf, bool, bool)> = Vec::new();
         for i in 0..zip.len() {
             let name = {
                 let f = zip.by_index(i)?;
@@ -580,23 +580,24 @@ impl<'a> Installer<'a> {
                 for c in &cs[2..] {
                     p.push(c);
                 }
-                plan.push((i, p, key == "scripts"));
+                plan.push((i, p, key == "scripts", !matches!(key, "purelib" | "platlib")));
             } else {
                 let mut p = lib.clone();
                 for c in &cs {
                     p.push(c);
                 }
-                plan.push((i, p, false));
+                plan.push((i, p, false, false));
             }
         }
-        let mut files: Vec<PathBuf> = Vec::new();
+        // 落地清单：路径 + 是否按绝对路径写进 RECORD
+        let mut inst: Vec<(PathBuf, bool)> = Vec::new();
         let mut scripts: Vec<PathBuf> = Vec::new();
         let mut names: Vec<String> = Vec::new();
         if !self.opts.dry_run {
             if self.opts.verbose > 0 && !self.opts.quiet {
                 eprintln!("  Unpacking {fname}");
             }
-            for (i, dst, is_script) in plan {
+            for (i, dst, is_script, abs) in plan {
                 let mut buf = Vec::new();
                 {
                     let mut f = zip.by_index(i)?;
@@ -605,10 +606,10 @@ impl<'a> Installer<'a> {
                 if is_script {
                     let made = self.put_script(&dst, &buf)?;
                     scripts.extend(made.iter().cloned());
-                    files.extend(made);
+                    inst.extend(made.into_iter().map(|p| (p, abs)));
                 } else {
                     put(&dst, &buf)?;
-                    files.push(dst);
+                    inst.push((dst, abs));
                 }
             }
             // entry points 启动器
@@ -637,17 +638,17 @@ impl<'a> Installer<'a> {
                         .unwrap_or_else(|| enm.clone()),
                 );
                 scripts.push(made.clone());
-                files.push(made);
+                inst.push((made, true));
             }
             // 元数据文件
             let didir = lib.join(&di);
             let p = didir.join("INSTALLER");
             put(&p, b"rip\n")?;
-            files.push(p);
+            inst.push((p, false));
             if requested {
                 let p = didir.join("REQUESTED");
                 put(&p, b"")?;
-                files.push(p);
+                inst.push((p, false));
             }
             if let Some(u) = direct_url {
                 let js = if u.starts_with("file://") && !u.contains(".whl") && !u.contains(".tar.gz") {
@@ -657,27 +658,28 @@ impl<'a> Installer<'a> {
                 };
                 let p = didir.join("direct_url.json");
                 put(&p, js.as_bytes())?;
-                files.push(p);
+                inst.push((p, false));
             }
-            // RECORD：site-packages 内记相对路径，其余记绝对路径
-            let mut rows: Vec<String> = Vec::with_capacity(files.len() + 1);
-            for f in &files {
+            // RECORD：site-packages 内记相对路径，scripts/data 记绝对路径
+            let mut rows: Vec<String> = Vec::with_capacity(inst.len() + 1);
+            for (f, abs) in &inst {
                 let data = fs::read(f).unwrap_or_default();
                 let s = match f.strip_prefix(&lib) {
-                    Ok(r) => slash(r),
-                    Err(_) => slash(f),
+                    Ok(r) if !*abs => slash(r),
+                    _ => slash(f),
                 };
                 rows.push(format!("{s},sha256={},{}", sha256_b64(&data), data.len()));
             }
             rows.push(format!("{di}/RECORD,,"));
             let rec = didir.join("RECORD");
             put(&rec, format!("{}\n", rows.join("\n")).as_bytes())?;
-            files.push(rec);
+            inst.push((rec, false));
             if self.opts.compile {
                 self.compile(&lib);
             }
             self.warn_scripts(&names);
         }
+        let files: Vec<PathBuf> = inst.into_iter().map(|(p, _)| p).collect();
         Ok(InstallOutcome {
             name: nm,
             version: ver,
@@ -1080,6 +1082,14 @@ mod tests {
         let rec = fs::read_to_string(didir.join("RECORD")).unwrap();
         assert!(rec.contains("demo/__init__.py,sha256="));
         assert!(rec.contains("demo-1.0.dist-info/RECORD,,\n"));
+        // scripts 记绝对路径
+        let sd = format!("{}/", slash(sc.scripts.as_path()));
+        let abs_script = rec.lines().any(|l| {
+            l.strip_prefix(&sd)
+                .map(|r| r.starts_with("demo") && l.contains("sha256="))
+                .unwrap_or(false)
+        });
+        assert!(abs_script, "script not recorded as absolute path: {rec}");
         assert_eq!(fs::read_to_string(didir.join("INSTALLER")).unwrap(), "rip\n");
         assert!(didir.join("REQUESTED").exists());
         if cfg!(windows) {
@@ -1096,6 +1106,16 @@ mod tests {
                 assert_ne!(m & 0o111, 0);
             }
         }
+
+        // 生成的启动器能真的跑起来
+        let tool = if cfg!(windows) {
+            sc.scripts.join("demo-tool.py.exe")
+        } else {
+            sc.scripts.join("demo-tool.py")
+        };
+        let r = std::process::Command::new(&tool).output().unwrap();
+        assert_eq!(r.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&r.stdout).trim(), "hi");
 
         let d = metadata::list_installed(std::slice::from_ref(&sc.purelib))
             .unwrap()

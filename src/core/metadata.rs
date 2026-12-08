@@ -397,14 +397,24 @@ fn is_editable(dir: &Path, canon: &str, du: &Option<DirectUrl>) -> bool {
     let Some(parent) = dir.parent() else {
         return false;
     };
+    let pre = format!("{canon}-");
     let pth = format!("{canon}.pth");
     match fs::read_dir(parent) {
         Ok(rd) => rd.flatten().any(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            if n.starts_with("__editable__") {
-                return true;
+            // 只认本 dist 的记录：__editable__.name-1.0.pth / __editable___name_1_0_finder.py
+            if let Some(r) = n.strip_prefix("__editable__") {
+                let stem = r
+                    .trim_start_matches('.')
+                    .trim_start_matches('_')
+                    .trim_end_matches(".pth")
+                    .trim_end_matches(".py");
+                let fold = canonicalize_name(stem);
+                return fold == canon || fold.starts_with(&pre);
             }
-            n == pth && e.path().is_file() && fs::metadata(e.path()).map(|m| m.len() > 0).unwrap_or(false)
+            n == pth
+                && e.path().is_file()
+                && fs::metadata(e.path()).map(|m| m.len() > 0).unwrap_or(false)
         }),
         Err(_) => false,
     }
@@ -417,7 +427,12 @@ fn build_dist(dir: &Path, dn: &str) -> InstalledDist {
         .find_map(|s| dn.strip_suffix(s))
         .unwrap_or(dn);
     let (dn_name, dn_ver) = split_name_ver(stem);
-    let meta = read_meta_dir(dir).unwrap_or_default();
+    let mut meta = read_meta_dir(dir).unwrap_or_default();
+    // 新版 setuptools 的 METADATA 不再写 Entry-points，改从 dist-info/entry_points.txt 取
+    if meta.entry_points_raw.is_none() {
+        meta.entry_points_raw =
+            read_text(&dir.join("entry_points.txt")).filter(|t| !t.trim().is_empty());
+    }
     let display = if meta.name.trim().is_empty() {
         dn_name
     } else {
@@ -723,8 +738,26 @@ mod tests {
         let ds = list_installed(&[d.path().to_path_buf()]).unwrap();
         assert!(ds[0].editable);
         // 无 RECORD 时返回空
-        fs::remove_file(d.path().join("e.pth")).unwrap();
         assert!(installed_files(&ds[0]).unwrap().is_empty());
+        // 别的 dist 的 __editable__ 记录不算
+        fs::remove_file(d.path().join("e.pth")).unwrap();
+        fs::write(d.path().join("__editable__.other-2.0.pth"), "/src/other\n").unwrap();
+        assert!(!list_installed(&[d.path().to_path_buf()]).unwrap()[0].editable);
+        // 本 dist 的两种记录都算
+        fs::write(d.path().join("__editable__.e-1.0.pth"), "/src/e\n").unwrap();
+        assert!(list_installed(&[d.path().to_path_buf()]).unwrap()[0].editable);
+        fs::remove_file(d.path().join("__editable__.e-1.0.pth")).unwrap();
+        fs::write(d.path().join("__editable___e_1_0_finder.py"), "").unwrap();
+        assert!(list_installed(&[d.path().to_path_buf()]).unwrap()[0].editable);
+        // 空 pth 不算
+        fs::remove_file(d.path().join("__editable___e_1_0_finder.py")).unwrap();
+        fs::write(d.path().join("e.pth"), "").unwrap();
+        assert!(!list_installed(&[d.path().to_path_buf()]).unwrap()[0].editable);
+        // 无 Entry-points 头时用 entry_points.txt 兜底
+        fs::write(di.join("entry_points.txt"), "[console_scripts]\ne = pkg:main\n").unwrap();
+        let ds = list_installed(&[d.path().to_path_buf()]).unwrap();
+        let raw = ds[0].metadata.entry_points_raw.clone().unwrap();
+        assert_eq!(parse_entry_points(&raw), vec![("console_scripts".to_string(), "e".to_string(), "pkg:main".to_string())]);
     }
 
     #[test]

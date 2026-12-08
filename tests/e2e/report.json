@@ -1,29 +1,57 @@
 {
-    "time":  "2026-12-08T12:21:12",
+    "time":  "2026-12-08T12:22:35",
     "rip":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd",
     "venv":  "D:\\RustReplant\\rip\\.e2e\\venv",
-    "filter":  "^hash$",
-    "skipNet":  true,
+    "filter":  "help",
+    "skipNet":  false,
     "summary":  {
-                    "passed":  0,
-                    "failed":  1,
+                    "passed":  3,
+                    "failed":  0,
                     "skipped":  0,
-                    "selected":  1,
+                    "selected":  3,
                     "total":  41
                 },
     "cases":  [
                   {
                       "tail":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
-                      "cmd":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd hash D:\\RustReplant\\rip\\.e2e\\tmp\\hash\\hash.bin",
+                      "cmd":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd --help",
                       "tags":  [
 
                                ],
-                      "reason":  "validate: sha256 e4af979e48fb1310141ae442ba3b48c17936d35024e01941d4024ebe125e3e77 not in output",
+                      "reason":  "",
                       "output":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
-                      "name":  "hash",
-                      "ms":  320,
-                      "expect":  "exit=0 expect= reject=",
-                      "status":  "FAIL",
+                      "name":  "help",
+                      "ms":  252,
+                      "expect":  "exit=0 expect=(?i)usage ; (?i)install ; (?i)uninstall ; (?i)\\blist\\b ; (?i)\\bshow\\b ; (?i)\\bfreeze\\b reject=",
+                      "status":  "PASS",
+                      "rc":  0
+                  },
+                  {
+                      "tail":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "cmd":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd install --help",
+                      "tags":  [
+
+                               ],
+                      "reason":  "",
+                      "output":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "name":  "help_install_flag",
+                      "ms":  54,
+                      "expect":  "exit=0 expect=(?i)usage ; (?i)--target ; (?i)--no-deps reject=",
+                      "status":  "PASS",
+                      "rc":  0
+                  },
+                  {
+                      "tail":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "cmd":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd help install",
+                      "tags":  [
+
+                               ],
+                      "reason":  "",
+                      "output":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "name":  "help_subcmd",
+                      "ms":  53,
+                      "expect":  "exit=0 expect=(?i)(usage|options) reject=",
+                      "status":  "PASS",
                       "rc":  0
                   }
               ]
