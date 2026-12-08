@@ -395,10 +395,7 @@ fn zip_dir(src: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
     while let Some(d) = stack.pop() {
         for ent in std::fs::read_dir(&d)?.flatten() {
             let p = ent.path();
-            let nm = ent
-                .file_name()
-                .to_string_lossy()
-                .to_string();
+            let nm = ent.file_name().to_string_lossy().to_string();
             if nm == ".git" || nm == "target" || nm == "__pycache__" || nm == ".venv" {
                 continue;
             }
@@ -517,7 +514,11 @@ fn resolve_fail(resv: &Resolver<'_>, pending: &[Requirement], err: RipError) -> 
         } else {
             rq.name.clone()
         };
-        if resv.versions(&rq.canonical_name).map(|v| v.is_empty()).unwrap_or(true) {
+        if resv
+            .versions(&rq.canonical_name)
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+        {
             miss.push(nm);
         }
     }
@@ -547,7 +548,10 @@ fn read_req_file(
         if l.is_empty() {
             continue;
         }
-        if let Some(rest) = l.strip_prefix("-e ").or_else(|| l.strip_prefix("--editable ")) {
+        if let Some(rest) = l
+            .strip_prefix("-e ")
+            .or_else(|| l.strip_prefix("--editable "))
+        {
             edit.push(PathBuf::from(rest.trim()));
             continue;
         }
@@ -668,7 +672,10 @@ fn build_plans(
             if rd.requested {
                 note(
                     &e.o,
-                    &format!("Requirement already satisfied: {} ({})", rd.display_name, ver),
+                    &format!(
+                        "Requirement already satisfied: {} ({})",
+                        rd.display_name, ver
+                    ),
                 );
             }
             continue;
@@ -687,7 +694,10 @@ fn build_plans(
             }
         }
         if let Some(w) = &whl {
-            let fname = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let fname = w
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
             if !wheel_ok(&e.tags, &fname) {
                 return Err(RipError::msg(format!(
                     "ERROR: {fname} is not a supported wheel on this platform."
@@ -708,7 +718,10 @@ fn build_plans(
     for lo in locs {
         match lo {
             Local::Wheel(p) => {
-                let fname = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let (nm, disp, ver) = whl_nv(&fname);
                 eprintln!("Processing {}", p.display());
                 if !wheel_ok(&e.tags, &fname) {
@@ -743,7 +756,10 @@ fn build_plans(
                 });
             }
             Local::Sdist(p) => {
-                let fname = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let (nm, ver) =
                     resolver::sdist_parts(&fname).unwrap_or_else(|| (fname.clone(), String::new()));
                 eprintln!("Processing {}", p.display());
@@ -765,7 +781,10 @@ fn build_plans(
                 });
             }
             Local::Dir(p) => {
-                let disp = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let disp = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 eprintln!("Processing {}", p.display());
                 let whl = if dry {
                     eprintln!("  Building wheel for {disp} (pyproject.toml)");
@@ -775,7 +794,10 @@ fn build_plans(
                 };
                 let (nm, disp, ver) = match &whl {
                     Some(w) => {
-                        let f = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        let f = w
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_default();
                         whl_nv(&f)
                     }
                     None => (metadata::canonicalize_name(&disp), disp, String::new()),
@@ -837,7 +859,12 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
     // 已满足的 root 先报掉，不进解析
     let mut pending: Vec<Requirement> = Vec::new();
     for rq in roots {
-        if rq.marker.as_ref().map(|m| !m.evaluate(&e.menv)).unwrap_or(false) {
+        if rq
+            .marker
+            .as_ref()
+            .map(|m| !m.evaluate(&e.menv))
+            .unwrap_or(false)
+        {
             continue;
         }
         if !a.ignore_installed && !a.force_reinstall && !a.upgrade {
@@ -921,7 +948,10 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
                     note(&e.o, &format!("  Attempting uninstall: {}", old.name));
                     note(
                         &e.o,
-                        &format!("Found existing installation: {} {}", old.display_name, old.version),
+                        &format!(
+                            "Found existing installation: {} {}",
+                            old.display_name, old.version
+                        ),
                     );
                     note(
                         &e.o,
@@ -1093,7 +1123,10 @@ fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
     for lo in &locs {
         match lo {
             Local::Wheel(p) | Local::Sdist(p) => {
-                let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let nm = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let dst = a.dest.join(&nm);
                 std::fs::copy(p, &dst)?;
                 println!("Saved {}", dst.display());
@@ -1152,12 +1185,18 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
         match lo {
             Local::Wheel(p) => whls.push(p.clone()),
             Local::Sdist(p) => {
-                let f = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let f = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let nm = resolver::sdist_parts(&f).map(|x| x.0).unwrap_or(f);
                 whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
             }
             Local::Dir(p) => {
-                let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let nm = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
             }
             Local::WheelUrl(lnk) => {
@@ -1168,7 +1207,10 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
         }
     }
     for w in whls {
-        let nm = w.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let nm = w
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         let dst = a.wheel_dir.join(&nm);
         if w != dst {
             std::fs::copy(&w, &dst)?;
@@ -1192,7 +1234,11 @@ fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
                 continue;
             }
             if let Some(rq) = pep508::parse_req_line(&l)? {
-                names.push(if rq.name.is_empty() { rq.canonical_name } else { rq.name });
+                names.push(if rq.name.is_empty() {
+                    rq.canonical_name
+                } else {
+                    rq.name
+                });
             }
         }
     }
@@ -1214,7 +1260,10 @@ fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
         match metadata::find_installed(nm, &ipaths)? {
             None => warn(&format!("Skipping {nm} as it is not installed.")),
             Some(d) => {
-                eprintln!("Found existing installation: {} {}", d.display_name, d.version);
+                eprintln!(
+                    "Found existing installation: {} {}",
+                    d.display_name, d.version
+                );
                 eprintln!("    Uninstalling {}-{}:", d.display_name, d.version);
                 if a.dry_run {
                     let files = metadata::installed_files(&d)?;
@@ -1227,7 +1276,10 @@ fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
                     }
                 } else {
                     ins.uninstall(&d, false)?;
-                    eprintln!("      Successfully uninstalled {}-{}", d.display_name, d.version);
+                    eprintln!(
+                        "      Successfully uninstalled {}-{}",
+                        d.display_name, d.version
+                    );
                 }
             }
         }
@@ -1389,7 +1441,10 @@ fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
                 }
                 arr.push(serde_json::Value::Object(o));
             }
-            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Array(arr))?);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::Value::Array(arr))?
+            );
         }
         ListFormat::Columns => {
             let editable = ds.iter().any(|d| d.editable) && !a.exclude_editable;
@@ -1407,7 +1462,10 @@ fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
                 let mut r: Vec<String> = vec![d.display_name.clone(), d.version.clone()];
                 if editable {
                     r.push(if d.editable {
-                        d.direct_url.as_ref().map(|u| u.url.clone()).unwrap_or_default()
+                        d.direct_url
+                            .as_ref()
+                            .map(|u| u.url.clone())
+                            .unwrap_or_default()
                     } else {
                         String::new()
                     });
@@ -1732,7 +1790,10 @@ fn cmd_index(c: &Cli, a: &IndexArgs) -> Result<i32> {
             let latest = vs
                 .iter()
                 .find(|(s, y)| {
-                    !*y && (v.pre || Version::parse(s).map(|x| !x.is_prerelease()).unwrap_or(true))
+                    !*y && (v.pre
+                        || Version::parse(s)
+                            .map(|x| !x.is_prerelease())
+                            .unwrap_or(true))
                 })
                 .map(|x| x.0.clone())
                 .unwrap_or_else(|| vs[0].0.clone());
@@ -1754,7 +1815,9 @@ fn cmd_index(c: &Cli, a: &IndexArgs) -> Result<i32> {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// XML-RPC search 调用体
@@ -1929,7 +1992,8 @@ fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
 
 fn hash_file(p: &Path, algs: &[String]) -> Result<Vec<(String, String)>> {
     use sha2::{Digest, Sha256, Sha384, Sha512};
-    let data = std::fs::read(p).map_err(|e| fail(format!("Could not read {}: {e}", p.display())))?;
+    let data =
+        std::fs::read(p).map_err(|e| fail(format!("Could not read {}: {e}", p.display())))?;
     let mut out = Vec::new();
     for a in algs {
         let hx = match a.as_str() {
@@ -2018,7 +2082,10 @@ fn cmd_debug(c: &Cli, a: &DebugArgs) -> Result<i32> {
     // --platform/--python-version/--implementation/--abi 接受并忽略
     let _ = (&a.platform, &a.python_version, &a.implementation, &a.abi);
     println!("rip version: {VER}");
-    println!("Python version: {} ({})", e.info.version, e.info.sys_platform);
+    println!(
+        "Python version: {} ({})",
+        e.info.version, e.info.sys_platform
+    );
     println!("sys.executable: {}", e.info.executable);
     println!("sys.platform: {}", e.info.sys_platform);
     println!("sys.implementation:");
@@ -2029,7 +2096,13 @@ fn cmd_debug(c: &Cli, a: &DebugArgs) -> Result<i32> {
     println!("soabi: {}", e.info.soabi.clone().unwrap_or_default());
     println!("ext_suffix: {}", e.info.ext_suffix);
     println!("in_venv: {}", e.info.in_venv);
-    let top: Vec<String> = e.tags.ranked().iter().take(10).map(|t| t.as_str()).collect();
+    let top: Vec<String> = e
+        .tags
+        .ranked()
+        .iter()
+        .take(10)
+        .map(|t| t.as_str())
+        .collect();
     println!("supported tags (top 10): {}", top.join(", "));
     if a.list_installed {
         println!("--- installed ---");

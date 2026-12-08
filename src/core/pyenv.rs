@@ -213,7 +213,11 @@ pub fn probe(exe: &str) -> Result<InterpInfo> {
     };
 
     let mut sfx: Vec<String> = Vec::new();
-    for s in raw.ext_suffixes.iter().chain(std::iter::once(&raw.ext_suffix)) {
+    for s in raw
+        .ext_suffixes
+        .iter()
+        .chain(std::iter::once(&raw.ext_suffix))
+    {
         if !s.is_empty() && !sfx.contains(s) {
             sfx.push(s.clone());
         }

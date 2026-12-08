@@ -62,7 +62,7 @@ jobs:
           if-no-files-found: error
 
   wheel:
-    name: build & publish wheel
+    name: build wheel
     # build_wheel.py 打的是 py3-none-win_amd64 且需要 rip.exe，只能在 Windows 上跑
     runs-on: windows-latest
     steps:
@@ -89,12 +89,30 @@ jobs:
       - name: Build wheel
         run: python packaging/build_wheel.py --version ${{ steps.ver.outputs.version }} --out dist
 
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-dist
+          path: dist/*.whl
+          if-no-files-found: error
+
+  pypi:
+    name: publish to PyPI
+    needs: [wheel]
+    # pypa/gh-action-pypi-publish 只能在 GNU/Linux 上运行
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheel-dist
+          path: dist
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist/
-          # 同一个版本重复触发 tag 时不要因为"文件已存在"整体失败
+          # 同一版本重复触发 tag 时不要因为"文件已存在"整体失败
           skip-existing: true
 
   release:

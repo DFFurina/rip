@@ -40,10 +40,7 @@ fn cfg_files() -> Vec<(Scope, PathBuf)> {
         if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
             v.push((Scope::User, PathBuf::from(xdg).join("pip").join("pip.conf")));
         } else if let Some(h) = dirs::home_dir() {
-            v.push((
-                Scope::User,
-                h.join(".config").join("pip").join("pip.conf"),
-            ));
+            v.push((Scope::User, h.join(".config").join("pip").join("pip.conf")));
         }
     }
     v
@@ -200,16 +197,15 @@ impl Config {
             });
             m.insert(k.clone(), (v.clone(), scope));
         }
-        let mut v: Vec<(String, String, String)> = m
-            .into_iter()
-            .map(|(k, (val, s))| (k, val, s))
-            .collect();
+        let mut v: Vec<(String, String, String)> =
+            m.into_iter().map(|(k, (val, s))| (k, val, s)).collect();
         v.sort();
         v
     }
 
     pub fn push(&mut self, key: &str, value: &str) {
-        self.entries.push((key.to_string(), value.to_string(), None));
+        self.entries
+            .push((key.to_string(), value.to_string(), None));
     }
 }
 

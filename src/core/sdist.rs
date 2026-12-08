@@ -92,13 +92,7 @@ pub fn build_wheel_ex(
 
     // 2) 再问后端还需要什么
     let mut deps: Vec<String> = Vec::new();
-    if let Ok(extra) = run_driver(
-        &py,
-        &driver,
-        &root,
-        "get_requires_for_build_wheel",
-        &envs,
-    ) {
+    if let Ok(extra) = run_driver(&py, &driver, &root, "get_requires_for_build_wheel", &envs) {
         if let Some(idx) = extra.find("RIPWHEEL:") {
             let line = extra[idx + 9..].lines().next().unwrap_or("");
             if let Ok(v) = serde_json::from_str::<Vec<String>>(line.trim()) {
@@ -124,7 +118,12 @@ pub fn build_wheel_ex(
             tail(&out, 12)
         ))
     })?;
-    let name = out[idx + 9..].lines().next().unwrap_or("").trim().to_string();
+    let name = out[idx + 9..]
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let whl = out_abs.join(&name);
     if !whl.exists() {
         return Err(RipError::Msg(format!(
@@ -148,7 +147,13 @@ fn install_into(py: &str, deps: &[String], opts: &BuildOpts) -> Result<()> {
     if !opts.quiet {
         eprintln!("  Installing build dependencies: {}", deps.join(", "));
     }
-    let mut args = vec!["-m", "pip", "install", "--quiet", "--disable-pip-version-check"];
+    let mut args = vec![
+        "-m",
+        "pip",
+        "install",
+        "--quiet",
+        "--disable-pip-version-check",
+    ];
     for d in deps {
         args.push(d.as_str());
     }

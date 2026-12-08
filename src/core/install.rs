@@ -59,7 +59,8 @@ fn flat_scheme(info: &InterpInfo, t: &Path) -> Scheme {
 fn user_scheme(info: &InterpInfo) -> Result<Scheme> {
     let mm = format!("{}{}", info.major, info.minor);
     if cfg!(windows) {
-        let app = dirs::config_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate %APPDATA%"))?;
+        let app =
+            dirs::config_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate %APPDATA%"))?;
         let base = app.join("Python").join(format!("Python{mm}"));
         let sp = base.join("site-packages");
         return Ok(Scheme {
@@ -72,7 +73,8 @@ fn user_scheme(info: &InterpInfo) -> Result<Scheme> {
             prefix: base,
         });
     }
-    let home = dirs::home_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate home directory"))?;
+    let home =
+        dirs::home_dir().ok_or_else(|| RipError::msg("ERROR: cannot locate home directory"))?;
     let base = home.join(".local");
     let py = format!("python{}.{}", info.major, info.minor);
     let sp = base.join("lib").join(&py).join("site-packages");
@@ -151,7 +153,11 @@ pub fn scheme_for(
 }
 
 /// 列出 site-packages 搜索路径（用于 list/show/freeze）
-pub fn installed_paths(info: &InterpInfo, target: Option<&Path>, user: bool) -> Result<Vec<PathBuf>> {
+pub fn installed_paths(
+    info: &InterpInfo,
+    target: Option<&Path>,
+    user: bool,
+) -> Result<Vec<PathBuf>> {
     if let Some(t) = target {
         return Ok(vec![t.to_path_buf()]);
     }
@@ -346,7 +352,9 @@ fn req_name(r: &str) -> Option<String> {
     }
     let t = r.trim();
     let cut = t
-        .find(|c: char| c.is_whitespace() || matches!(c, '[' | '<' | '>' | '=' | '!' | '~' | ';' | '('))
+        .find(|c: char| {
+            c.is_whitespace() || matches!(c, '[' | '<' | '>' | '=' | '!' | '~' | ';' | '(')
+        })
         .unwrap_or(t.len());
     let n = t[..cut].trim();
     if n.is_empty() {
@@ -419,7 +427,12 @@ fn make_exec(p: &Path) -> Result<()> {
 }
 
 impl<'a> Installer<'a> {
-    pub fn new(info: &'a InterpInfo, tags: &'a TagSet, scheme: Scheme, opts: InstallOptions) -> Self {
+    pub fn new(
+        info: &'a InterpInfo,
+        tags: &'a TagSet,
+        scheme: Scheme,
+        opts: InstallOptions,
+    ) -> Self {
         Installer {
             info,
             tags,
@@ -460,7 +473,13 @@ impl<'a> Installer<'a> {
     }
 
     /// 生成 entry point 启动器，返回落地文件
-    fn entry_launcher(&self, dst: &Path, py: &str, code: &str, extra: &[String]) -> Result<PathBuf> {
+    fn entry_launcher(
+        &self,
+        dst: &Path,
+        py: &str,
+        code: &str,
+        extra: &[String],
+    ) -> Result<PathBuf> {
         #[cfg(windows)]
         {
             let mut args = vec!["-c".to_string(), code.to_string()];
@@ -576,7 +595,9 @@ impl<'a> Installer<'a> {
                 f.name().to_string()
             };
             if unsafe_rel(&name) {
-                return Err(RipError::msg(format!("ERROR: unsafe path in wheel: {name}")));
+                return Err(RipError::msg(format!(
+                    "ERROR: unsafe path in wheel: {name}"
+                )));
             }
             let cs: Vec<&str> = name
                 .split('/')
@@ -602,7 +623,12 @@ impl<'a> Installer<'a> {
                 for c in &cs[2..] {
                     p.push(c);
                 }
-                plan.push((i, p, key == "scripts", !matches!(key, "purelib" | "platlib")));
+                plan.push((
+                    i,
+                    p,
+                    key == "scripts",
+                    !matches!(key, "purelib" | "platlib"),
+                ));
             } else {
                 let mut p = lib.clone();
                 for c in &cs {
@@ -673,11 +699,12 @@ impl<'a> Installer<'a> {
                 inst.push((p, false));
             }
             if let Some(u) = direct_url {
-                let js = if u.starts_with("file://") && !u.contains(".whl") && !u.contains(".tar.gz") {
-                    format!("{{\"url\":\"{u}\",\"dir_info\":{{\"editable\":true}}}}")
-                } else {
-                    format!("{{\"url\":\"{u}\",\"archive_info\":{{}}}}")
-                };
+                let js =
+                    if u.starts_with("file://") && !u.contains(".whl") && !u.contains(".tar.gz") {
+                        format!("{{\"url\":\"{u}\",\"dir_info\":{{\"editable\":true}}}}")
+                    } else {
+                        format!("{{\"url\":\"{u}\",\"archive_info\":{{}}}}")
+                    };
                 let p = didir.join("direct_url.json");
                 put(&p, js.as_bytes())?;
                 inst.push((p, false));
@@ -898,7 +925,12 @@ pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
                     if !req.specifier.contains(&v) {
                         out.push(format!(
                             "{} {} has requirement {}{}, but you have {} {}.",
-                            d.display_name, d.version, req.name, req.specifier, have.display_name, have.version
+                            d.display_name,
+                            d.version,
+                            req.name,
+                            req.specifier,
+                            have.display_name,
+                            have.version
                         ));
                     }
                 }
@@ -927,12 +959,18 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
         "Home-page: {}\n",
         m.home_page.clone().unwrap_or_default()
     ));
-    s.push_str(&format!("Author: {}\n", m.author.clone().unwrap_or_default()));
+    s.push_str(&format!(
+        "Author: {}\n",
+        m.author.clone().unwrap_or_default()
+    ));
     s.push_str(&format!(
         "Author-email: {}\n",
         m.author_email.clone().unwrap_or_default()
     ));
-    s.push_str(&format!("License: {}\n", m.license.clone().unwrap_or_default()));
+    s.push_str(&format!(
+        "License: {}\n",
+        m.license.clone().unwrap_or_default()
+    ));
     s.push_str(&format!("Location: {}\n", loc.display()));
     let mut reqs: Vec<String> = m
         .requires_dist
@@ -955,7 +993,11 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
             .requires_dist
             .iter()
             .filter(|r| !is_extra_req(r))
-            .any(|r| req_name(r).map(|n| metadata::canonicalize_name(&n) == me).unwrap_or(false))
+            .any(|r| {
+                req_name(r)
+                    .map(|n| metadata::canonicalize_name(&n) == me)
+                    .unwrap_or(false)
+            })
         {
             rb.push(o.display_name.clone());
         }
@@ -964,7 +1006,10 @@ pub fn show_dist(d: &InstalledDist, files: bool, verbose: bool) -> String {
     rb.dedup();
     s.push_str(&format!("Required-by: {}\n", rb.join(", ")));
     if verbose {
-        s.push_str(&format!("Metadata-Version: {}\n", meta_version(&d.dist_info)));
+        s.push_str(&format!(
+            "Metadata-Version: {}\n",
+            meta_version(&d.dist_info)
+        ));
         for c in &m.classifiers {
             s.push_str(&format!("Classifier: {c}\n"));
         }
@@ -1080,7 +1125,9 @@ mod tests {
             ),
             (
                 "demo-1.0.dist-info/WHEEL".into(),
-                format!("Wheel-Version: 1.0\nGenerator: rip-test\nRoot-Is-Purelib: true\nTag: {tag}\n"),
+                format!(
+                    "Wheel-Version: 1.0\nGenerator: rip-test\nRoot-Is-Purelib: true\nTag: {tag}\n"
+                ),
             ),
             (
                 "demo-1.0.dist-info/entry_points.txt".into(),
@@ -1172,7 +1219,10 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(abs_script, "script not recorded as absolute path: {rec}");
-        assert_eq!(fs::read_to_string(didir.join("INSTALLER")).unwrap(), "rip\n");
+        assert_eq!(
+            fs::read_to_string(didir.join("INSTALLER")).unwrap(),
+            "rip\n"
+        );
         assert!(didir.join("REQUESTED").exists());
         if cfg!(windows) {
             assert!(sc.scripts.join("demo.exe").exists());
@@ -1184,7 +1234,10 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let m = fs::metadata(sc.scripts.join("demo")).unwrap().permissions().mode();
+                let m = fs::metadata(sc.scripts.join("demo"))
+                    .unwrap()
+                    .permissions()
+                    .mode();
                 assert_ne!(m & 0o111, 0);
             }
         }
@@ -1217,7 +1270,10 @@ mod tests {
         let p = tmp.path().join("bad-1.0-py3-none-any.whl");
         let mut z = zip::ZipWriter::new(File::create(&p).unwrap());
         let items = [
-            ("bad-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"),
+            (
+                "bad-1.0.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            ),
             ("../evil.py", "print(1)\n"),
         ];
         for (n, c) in items {
@@ -1236,12 +1292,18 @@ mod tests {
     fn wheel_rejects_other_platform() {
         let Some(inf) = info() else { return };
         let tmp = tempfile::tempdir().unwrap();
-        let whl = demo_wheel(tmp.path(), "demo-1.0-cp27-cp27m-manylinux1_x86_64.whl", "cp27-cp27m-manylinux1_x86_64");
+        let whl = demo_wheel(
+            tmp.path(),
+            "demo-1.0-cp27-cp27m-manylinux1_x86_64.whl",
+            "cp27-cp27m-manylinux1_x86_64",
+        );
         let tags = TagSet::for_interp(&inf);
         let sc = scheme_for(&inf, Some(tmp.path()), false, None).unwrap();
         let it = Installer::new(&inf, &tags, sc, InstallOptions::default());
         let e = it.install_wheel(&whl, false, None).unwrap_err();
-        assert!(e.to_string().contains("is not a supported wheel on this platform"));
+        assert!(e
+            .to_string()
+            .contains("is not a supported wheel on this platform"));
     }
 
     #[test]
@@ -1298,7 +1360,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let di = tmp.path().join("edit-1.0.dist-info");
         fs::create_dir_all(&di).unwrap();
-        fs::write(di.join("METADATA"), "Metadata-Version: 2.1\nName: edit\nVersion: 1.0\n").unwrap();
+        fs::write(
+            di.join("METADATA"),
+            "Metadata-Version: 2.1\nName: edit\nVersion: 1.0\n",
+        )
+        .unwrap();
         fs::write(
             di.join("direct_url.json"),
             "{\"url\":\"file:///proj\",\"dir_info\":{\"editable\":true}}",
@@ -1322,7 +1388,11 @@ mod tests {
     #[test]
     fn check_reports_missing_and_version() {
         let dists = vec![
-            dist("alpha", "1.0", &["beta>=2", "gamma", "delta; python_version<'3'"]),
+            dist(
+                "alpha",
+                "1.0",
+                &["beta>=2", "gamma", "delta; python_version<'3'"],
+            ),
             dist("beta", "1.0", &[]),
         ];
         let out = check_requirements(&dists);

@@ -485,7 +485,9 @@ impl Specifier {
                         return false;
                     }
                 }
-                if prospect.local.is_some() && prospect.base_version() == self.version.base_version() {
+                if prospect.local.is_some()
+                    && prospect.base_version() == self.version.base_version()
+                {
                     return false;
                 }
                 true
@@ -621,7 +623,14 @@ mod tests {
     #[test]
     fn ordering() {
         let order = [
-            "1.0.dev1", "1.0a1", "1.0a2", "1.0b1", "1.0rc1", "1.0", "1.0.post1", "1.1",
+            "1.0.dev1",
+            "1.0a1",
+            "1.0a2",
+            "1.0b1",
+            "1.0rc1",
+            "1.0",
+            "1.0.post1",
+            "1.1",
         ];
         for w in order.windows(2) {
             assert!(v(w[0]) < v(w[1]), "{} < {}", w[0], w[1]);
@@ -646,7 +655,9 @@ mod tests {
         assert!(!Specifier::parse("~=1.4.2")
             .unwrap()
             .contains(&v("1.5.0"), None));
-        assert!(!Specifier::parse(">=1.0").unwrap().contains(&v("1.1a1"), None));
+        assert!(!Specifier::parse(">=1.0")
+            .unwrap()
+            .contains(&v("1.1a1"), None));
         assert!(Specifier::parse(">=1.0")
             .unwrap()
             .contains(&v("1.1a1"), Some(true)));
@@ -667,11 +678,15 @@ mod tests {
 
     #[test]
     fn post_and_local_rules() {
-        assert!(!Specifier::parse(">1.7").unwrap().contains(&v("1.7.post1"), None));
+        assert!(!Specifier::parse(">1.7")
+            .unwrap()
+            .contains(&v("1.7.post1"), None));
         assert!(Specifier::parse(">1.7.post1")
             .unwrap()
             .contains(&v("1.7.post2"), None));
-        assert!(Specifier::parse("==1.0").unwrap().contains(&v("1.0+local"), None));
+        assert!(Specifier::parse("==1.0")
+            .unwrap()
+            .contains(&v("1.0+local"), None));
         assert!(!Specifier::parse("==1.0+other")
             .unwrap()
             .contains(&v("1.0+local"), None));

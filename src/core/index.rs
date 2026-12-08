@@ -42,7 +42,10 @@ impl FileLink {
 
     pub fn is_sdist(&self) -> bool {
         let f = self.filename.to_ascii_lowercase();
-        f.ends_with(".tar.gz") || f.ends_with(".tgz") || f.ends_with(".zip") || f.ends_with(".tar.bz2")
+        f.ends_with(".tar.gz")
+            || f.ends_with(".tgz")
+            || f.ends_with(".zip")
+            || f.ends_with(".tar.bz2")
     }
 
     /// wheel 文件名里的 tag 段（第 3 个 dash 之后去掉 .whl），非 wheel 返回 None
@@ -150,7 +153,10 @@ impl IndexClient {
             } else {
                 let r = self.request(fl, Some(SIMPLE_ACCEPT))?;
                 if !(200..300).contains(&r.status) {
-                    return Err(RipError::Http(format!("ERROR: {fl} returned status {}", r.status)));
+                    return Err(RipError::Http(format!(
+                        "ERROR: {fl} returned status {}",
+                        r.status
+                    )));
                 }
                 let body = String::from_utf8_lossy(&r.body).to_string();
                 let mut ls = if r.ctype.to_ascii_lowercase().contains("json") {
@@ -163,7 +169,10 @@ impl IndexClient {
                 }
                 ls
             };
-            let hit: Vec<FileLink> = ls.into_iter().filter(|l| file_matches(&l.filename, &c)).collect();
+            let hit: Vec<FileLink> = ls
+                .into_iter()
+                .filter(|l| file_matches(&l.filename, &c))
+                .collect();
             push_uniq(&mut out, &mut seen, hit);
         }
         Ok(out)
@@ -237,7 +246,10 @@ impl IndexClient {
         }
         let r = self.request(url, None)?;
         if !(200..300).contains(&r.status) {
-            return Err(RipError::Http(format!("ERROR: {url} returned status {}", r.status)));
+            return Err(RipError::Http(format!(
+                "ERROR: {url} returned status {}",
+                r.status
+            )));
         }
         if cacheable(url, &r.ctype, &r.cc) {
             let _ = self.cache.put_http(url, &r.body);
@@ -270,7 +282,10 @@ impl IndexClient {
             return Ok(None);
         }
         if !(200..300).contains(&r.status) {
-            return Err(RipError::Http(format!("ERROR: {page} returned status {}", r.status)));
+            return Err(RipError::Http(format!(
+                "ERROR: {page} returned status {}",
+                r.status
+            )));
         }
         let body = String::from_utf8_lossy(&r.body).to_string();
         let mut ls = if r.ctype.to_ascii_lowercase().contains("json") {
@@ -292,14 +307,19 @@ impl IndexClient {
             match self.try_once(url, accept, |_, _, _| {}) {
                 Ok(r) => {
                     if r.status >= 500 && att + 1 < n {
-                        last = Some(RipError::Http(format!("ERROR: {url} returned status {}", r.status)));
+                        last = Some(RipError::Http(format!(
+                            "ERROR: {url} returned status {}",
+                            r.status
+                        )));
                         std::thread::sleep(Duration::from_millis(500 * (att as u64 + 1)));
                         continue;
                     }
                     return Ok(r);
                 }
                 Err(s) => {
-                    last = Some(RipError::Http(format!("ERROR: request for {url} failed: {s}")));
+                    last = Some(RipError::Http(format!(
+                        "ERROR: request for {url} failed: {s}"
+                    )));
                     if att + 1 < n {
                         std::thread::sleep(Duration::from_millis(500 * (att as u64 + 1)));
                     }
@@ -310,7 +330,12 @@ impl IndexClient {
     }
 
     /// 读出响应头后回调 head，再读 body
-    fn try_once<F>(&self, url: &str, accept: Option<&str>, mut head: F) -> std::result::Result<Resp, String>
+    fn try_once<F>(
+        &self,
+        url: &str,
+        accept: Option<&str>,
+        mut head: F,
+    ) -> std::result::Result<Resp, String>
     where
         F: FnMut(u16, &str, Option<u64>),
     {
@@ -322,24 +347,38 @@ impl IndexClient {
             Ok(r) => r,
             Err(ureq::Error::Status(code, r)) => {
                 let ctype = r.header("Content-Type").unwrap_or("").to_string();
-                let cl = r.header("Content-Length").and_then(|s| s.parse::<u64>().ok());
+                let cl = r
+                    .header("Content-Length")
+                    .and_then(|s| s.parse::<u64>().ok());
                 head(code, &ctype, cl);
                 let mut body = Vec::new();
                 let _ = r.into_reader().read_to_end(&mut body);
-                return Ok(Resp { status: code, ctype, cc: String::new(), body });
+                return Ok(Resp {
+                    status: code,
+                    ctype,
+                    cc: String::new(),
+                    body,
+                });
             }
             Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
         };
         let status = r.status();
         let ctype = r.header("Content-Type").unwrap_or("").to_string();
         let cc = r.header("Cache-Control").unwrap_or("").to_string();
-        let cl = r.header("Content-Length").and_then(|s| s.parse::<u64>().ok());
+        let cl = r
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok());
         head(status, &ctype, cl);
         let mut body = Vec::new();
         if let Err(e) = r.into_reader().read_to_end(&mut body) {
             return Err(e.to_string());
         }
-        Ok(Resp { status, ctype, cc, body })
+        Ok(Resp {
+            status,
+            ctype,
+            cc,
+            body,
+        })
     }
 
     /// 下载一个文件（本地 file:// 直接读盘）
@@ -362,17 +401,26 @@ impl IndexClient {
             }) {
                 Ok(r) => {
                     if r.status >= 500 && att + 1 < n {
-                        last = Some(RipError::Http(format!("ERROR: {} returned status {}", lnk.url, r.status)));
+                        last = Some(RipError::Http(format!(
+                            "ERROR: {} returned status {}",
+                            lnk.url, r.status
+                        )));
                         std::thread::sleep(Duration::from_millis(500 * (att as u64 + 1)));
                         continue;
                     }
                     if !(200..300).contains(&r.status) {
-                        return Err(RipError::Http(format!("ERROR: {} returned status {}", lnk.url, r.status)));
+                        return Err(RipError::Http(format!(
+                            "ERROR: {} returned status {}",
+                            lnk.url, r.status
+                        )));
                     }
                     return Ok(r.body);
                 }
                 Err(s) => {
-                    last = Some(RipError::Http(format!("ERROR: request for {} failed: {s}", lnk.url)));
+                    last = Some(RipError::Http(format!(
+                        "ERROR: request for {} failed: {s}",
+                        lnk.url
+                    )));
                     if att + 1 < n {
                         std::thread::sleep(Duration::from_millis(500 * (att as u64 + 1)));
                     }
@@ -398,7 +446,10 @@ impl IndexClient {
 
     /// https 页面里的 http 链接升级成 https；trusted_hosts 内的 host 不升级
     fn fix_scheme(&self, u: &str, base: &str) -> String {
-        if u.starts_with("http://") && base.starts_with("https://") && !self.host_trusted(&host_of(u)) {
+        if u.starts_with("http://")
+            && base.starts_with("https://")
+            && !self.host_trusted(&host_of(u))
+        {
             return format!("https://{}", &u[7..]);
         }
         u.to_string()
@@ -416,7 +467,12 @@ fn build_agent(cfg: &IndexConfig) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(cfg.timeout.max(1)))
         .user_agent(&cfg.user_agent);
-    if let Some(p) = cfg.proxy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         match ureq::Proxy::new(p) {
             Ok(px) => b = b.proxy(px),
             Err(e) => {
@@ -469,7 +525,9 @@ fn frag_hashes(raw: &str) -> Vec<(String, String)> {
         for kv in f.split('&') {
             if let Some((k, v)) = kv.split_once('=') {
                 let k = k.to_ascii_lowercase();
-                if matches!(k.as_str(), "sha256" | "sha1" | "md5" | "sha512" | "blake2b") && !v.is_empty() {
+                if matches!(k.as_str(), "sha256" | "sha1" | "md5" | "sha512" | "blake2b")
+                    && !v.is_empty()
+                {
                     out.push((k, v.to_string()));
                 }
             }
@@ -482,17 +540,24 @@ fn frag_hashes(raw: &str) -> Vec<(String, String)> {
 fn parse_simple_html(base: &str, body: &str) -> Vec<FileLink> {
     let re_a = Regex::new(r#"(?is)<a\s((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</a>"#).unwrap();
     let re_href = Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#).unwrap();
-    let re_rp = Regex::new(r#"(?is)\bdata-requires-python\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#).unwrap();
-    let re_yk = Regex::new(r#"(?is)\bdata-yanked(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+)))?"#).unwrap();
+    let re_rp =
+        Regex::new(r#"(?is)\bdata-requires-python\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))"#)
+            .unwrap();
+    let re_yk =
+        Regex::new(r#"(?is)\bdata-yanked(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+)))?"#).unwrap();
     let re_tag = Regex::new(r#"(?s)<[^>]*>"#).unwrap();
     let mut out = Vec::new();
     for cap in re_a.captures_iter(body) {
         let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let raw_href = match re_href.captures(attrs).and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3))) {
+        let raw_href = match re_href
+            .captures(attrs)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)))
+        {
             Some(m) => m.as_str().to_string(),
             None => continue,
         };
-        let text = unescape_html(&re_tag.replace_all(cap.get(2).map(|m| m.as_str()).unwrap_or(""), ""));
+        let text =
+            unescape_html(&re_tag.replace_all(cap.get(2).map(|m| m.as_str()).unwrap_or(""), ""));
         let text = text.trim();
         let filename = if text.is_empty() {
             file_of(&raw_href)
@@ -529,11 +594,23 @@ fn parse_simple_html(base: &str, body: &str) -> Vec<FileLink> {
 fn parse_simple_json(base: &str, body: &str) -> Result<Vec<FileLink>> {
     let v: serde_json::Value = serde_json::from_str(body)
         .map_err(|e| RipError::Parse(format!("invalid index json: {e}")))?;
-    let files = v.get("files").and_then(|f| f.as_array()).cloned().unwrap_or_default();
+    let files = v
+        .get("files")
+        .and_then(|f| f.as_array())
+        .cloned()
+        .unwrap_or_default();
     let mut out = Vec::new();
     for f in files {
-        let filename = f.get("filename").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let raw = f.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let filename = f
+            .get("filename")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let raw = f
+            .get("url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
         if filename.is_empty() || raw.is_empty() {
             continue;
         }
@@ -553,7 +630,10 @@ fn parse_simple_json(base: &str, body: &str) -> Result<Vec<FileLink>> {
             Some(serde_json::Value::Bool(true)) => Some(String::new()),
             Some(serde_json::Value::String(s)) => Some(s.clone()),
             Some(serde_json::Value::Bool(false)) | None => None,
-            Some(other) => other.as_str().map(|s| s.to_string()).or(Some(String::new())),
+            Some(other) => other
+                .as_str()
+                .map(|s| s.to_string())
+                .or(Some(String::new())),
         };
         let size = f.get("size").and_then(|x| x.as_u64());
         out.push(FileLink {
@@ -588,10 +668,12 @@ fn unescape_html(s: &str) -> String {
                 if rep.is_none() {
                     rep = ent
                         .strip_prefix('#')
-                        .and_then(|n| match n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
-                            Some(h) => u32::from_str_radix(h, 16).ok(),
-                            None => n.parse::<u32>().ok(),
-                        })
+                        .and_then(
+                            |n| match n.strip_prefix('x').or_else(|| n.strip_prefix('X')) {
+                                Some(h) => u32::from_str_radix(h, 16).ok(),
+                                None => n.parse::<u32>().ok(),
+                            },
+                        )
                         .and_then(char::from_u32);
                 }
                 if let Some(c) = rep {
@@ -856,7 +938,11 @@ impl Cache {
                     .map(PathBuf::from)
                     .filter(|p| !p.as_os_str().is_empty())
             })
-            .unwrap_or_else(|| dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("rip"));
+            .unwrap_or_else(|| {
+                dirs::cache_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("rip")
+            });
         Cache::open_at(root, no_cache)
     }
 
@@ -900,7 +986,10 @@ impl Cache {
         for (p, sz) in walk(&self.wheel_dir()) {
             out.push(CacheEntry {
                 kind: "wheel".to_string(),
-                name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                name: p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
                 size: sz,
                 path: p,
             });
@@ -908,7 +997,10 @@ impl Cache {
         for (p, sz) in walk(&self.http_dir()) {
             out.push(CacheEntry {
                 kind: "http".to_string(),
-                name: p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
+                name: p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default(),
                 size: sz,
                 path: p,
             });
@@ -938,8 +1030,14 @@ impl Cache {
         let mut n = 0usize;
         let mut b = 0u64;
         for (p, sz) in walk(&self.wheel_dir()) {
-            let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-            let hit = glob_match(pattern, &name) || nv_of(&name).map(|nv| glob_match(pattern, &nv)).unwrap_or(false);
+            let name = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let hit = glob_match(pattern, &name)
+                || nv_of(&name)
+                    .map(|nv| glob_match(pattern, &nv))
+                    .unwrap_or(false);
             if !hit {
                 continue;
             }
@@ -956,7 +1054,10 @@ impl Cache {
         if self.off {
             return Ok(());
         }
-        let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
         if name.is_empty() {
             return Ok(());
         }
@@ -981,7 +1082,9 @@ impl Cache {
     }
 
     pub fn has_wheel(&self, filename: &str) -> bool {
-        self.wheel_path(filename).map(|p| p.is_file()).unwrap_or(false)
+        self.wheel_path(filename)
+            .map(|p| p.is_file())
+            .unwrap_or(false)
     }
 
     fn http_path(&self, url: &str) -> Option<PathBuf> {
@@ -1071,7 +1174,11 @@ mod tests {
         assert_eq!(l.wheel_tag_str().unwrap(), "py2.py3-none-any");
         assert_eq!(
             l.wheel_parts().unwrap(),
-            ("six".to_string(), "1.16.0".to_string(), "py2.py3-none-any".to_string())
+            (
+                "six".to_string(),
+                "1.16.0".to_string(),
+                "py2.py3-none-any".to_string()
+            )
         );
         let s = FileLink {
             filename: "six-1.16.0.tar.gz".to_string(),
@@ -1093,8 +1200,14 @@ mod tests {
         let ls = parse_simple_html("https://pypi.org/simple/six/", body);
         assert_eq!(ls.len(), 4);
         assert_eq!(ls[0].filename, "six-1.16.0-py2.py3-none-any.whl");
-        assert_eq!(ls[0].url, "https://pypi.org/packages/six-1.16.0-py2.py3-none-any.whl");
-        assert_eq!(ls[0].hashes, vec![("sha256".to_string(), "abc123".to_string())]);
+        assert_eq!(
+            ls[0].url,
+            "https://pypi.org/packages/six-1.16.0-py2.py3-none-any.whl"
+        );
+        assert_eq!(
+            ls[0].hashes,
+            vec![("sha256".to_string(), "abc123".to_string())]
+        );
         assert_eq!(ls[0].yanked, None);
         assert_eq!(ls[1].url, "https://pypi.org/simple/six/six-1.16.0.tar.gz");
         assert_eq!(ls[1].requires_python.as_deref(), Some(">=2.7, !=3.0.*"));
@@ -1125,13 +1238,21 @@ mod tests {
         }"#;
         let ls = parse_simple_json("https://pypi.org/simple/six/", body).unwrap();
         assert_eq!(ls.len(), 2);
-        assert_eq!(ls[0].url, "https://pypi.org/packages/six-1.16.0-py2.py3-none-any.whl");
+        assert_eq!(
+            ls[0].url,
+            "https://pypi.org/packages/six-1.16.0-py2.py3-none-any.whl"
+        );
         assert_eq!(ls[0].size, Some(11050));
         assert_eq!(ls[0].requires_python.as_deref(), Some(">=2.7"));
         assert_eq!(ls[0].yanked, None);
-        assert!(ls[0].hashes.contains(&("sha256".to_string(), "aa11".to_string())));
+        assert!(ls[0]
+            .hashes
+            .contains(&("sha256".to_string(), "aa11".to_string())));
         assert_eq!(ls[1].yanked.as_deref(), Some("bad"));
-        assert_eq!(ls[1].url, "https://files.example/six-1.17.0-py2.py3-none-any.whl");
+        assert_eq!(
+            ls[1].url,
+            "https://files.example/six-1.17.0-py2.py3-none-any.whl"
+        );
         assert!(parse_simple_json("https://x/", "not json").is_err());
         assert!(parse_simple_json("https://x/", "{}").unwrap().is_empty());
     }
@@ -1145,9 +1266,15 @@ mod tests {
         assert!(glob_match("SIX-1.16.0", "six-1.16.0"));
         assert!(!glob_match("six", "sixpack"));
         assert!(glob_match("*", "whatever"));
-        assert_eq!(nv_of("six-1.16.0-py2.py3-none-any.whl").unwrap(), "six-1.16.0");
+        assert_eq!(
+            nv_of("six-1.16.0-py2.py3-none-any.whl").unwrap(),
+            "six-1.16.0"
+        );
         assert_eq!(nv_of("six-1.16.0.tar.gz").unwrap(), "six-1.16.0");
-        assert!(glob_match("six-1.16.*", &nv_of("six-1.16.0-py2.py3-none-any.whl").unwrap()));
+        assert!(glob_match(
+            "six-1.16.*",
+            &nv_of("six-1.16.0-py2.py3-none-any.whl").unwrap()
+        ));
     }
 
     #[test]
@@ -1157,7 +1284,10 @@ mod tests {
         assert!(file_matches("six-1.16.0.tar.gz", &c));
         assert!(!file_matches("sixteeen-1.0-py3-none-any.whl", &c));
         let d = canon("python-dateutil");
-        assert!(file_matches("python_dateutil-2.8.2-py2.py3-none-any.whl", &d));
+        assert!(file_matches(
+            "python_dateutil-2.8.2-py2.py3-none-any.whl",
+            &d
+        ));
         let z = canon("zope.interface");
         assert!(file_matches("zope.interface-5.4.0.tar.gz", &z));
     }
@@ -1248,7 +1378,9 @@ mod tests {
         let c = IndexClient::new(cfg);
         let ls = c.project_files("Six").unwrap();
         assert_eq!(ls.len(), 2);
-        assert!(ls.iter().any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
+        assert!(ls
+            .iter()
+            .any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
         assert!(ls.iter().all(|l| l.url.starts_with("file://")));
 
         let mut cfg2 = IndexConfig::default();
@@ -1322,7 +1454,9 @@ mod tests {
             );
         }
         assert!(!ls.is_empty());
-        assert!(ls.iter().any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
+        assert!(ls
+            .iter()
+            .any(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl"));
     }
 
     #[test]
@@ -1331,7 +1465,10 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let c = IndexClient::with_root(IndexConfig::default(), t.path().join("cache"));
         let ls = c.project_files("six").unwrap();
-        let l = ls.iter().find(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl").unwrap();
+        let l = ls
+            .iter()
+            .find(|l| l.filename == "six-1.16.0-py2.py3-none-any.whl")
+            .unwrap();
         assert!(link_sha256(l).is_some());
         let p = c.download(l, &t.path().join("out")).unwrap();
         let n = fs::metadata(&p).unwrap().len();

@@ -248,10 +248,12 @@ pub fn read_metadata_from_wheel(path: &Path) -> Result<(CoreMetadata, Option<Whe
             _ => {}
         }
     }
-    let text = meta.ok_or_else(|| {
-        RipError::Parse(format!("no .dist-info/METADATA in {}", path.display()))
-    })?;
-    Ok((parse_metadata(&text), wheel.as_deref().map(parse_wheel_meta)))
+    let text = meta
+        .ok_or_else(|| RipError::Parse(format!("no .dist-info/METADATA in {}", path.display())))?;
+    Ok((
+        parse_metadata(&text),
+        wheel.as_deref().map(parse_wheel_meta),
+    ))
 }
 
 /// 读 .dist-info 目录（已解包）里的 METADATA，egg-info 用 PKG-INFO
@@ -372,7 +374,9 @@ fn ver_gt(a: &str, b: &str) -> bool {
 
 /// 读 CRLF 或 LF 文本文件，失败返回 None
 fn read_text(p: &Path) -> Option<String> {
-    fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    fs::read(p)
+        .ok()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
 /// dist-info/egg-info 目录里的元数据，缺失返回 None
@@ -389,7 +393,11 @@ fn read_meta_dir(dir: &Path) -> Option<CoreMetadata> {
 fn is_editable(dir: &Path, canon: &str, du: &Option<DirectUrl>) -> bool {
     if let Some(d) = du {
         if let Some(di) = &d.dir_info {
-            if di.get("editable").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if di
+                .get("editable")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
                 return true;
             }
         }
@@ -567,10 +575,17 @@ mod tests {
         assert_eq!(m.provides_extra, vec!["dev".to_string()]);
         assert_eq!(m.project_urls.len(), 2);
         assert_eq!(m.project_urls[0].0, "Source");
-        assert_eq!(m.project_urls[1].1, "https://github.com/DFFurina/rip/issues");
+        assert_eq!(
+            m.project_urls[1].1,
+            "https://github.com/DFFurina/rip/issues"
+        );
         assert_eq!(m.description.as_deref(), Some("long text line1\nline2"));
         // 续行展开：Entry-points 的第二行保留在 raw 里
-        assert!(m.entry_points_raw.as_deref().unwrap().contains("rip = rip.cli:main"));
+        assert!(m
+            .entry_points_raw
+            .as_deref()
+            .unwrap()
+            .contains("rip = rip.cli:main"));
         // 18 个头，重复头都在，正文行不计入
         assert_eq!(m.headers.len(), 18);
     }
@@ -609,11 +624,25 @@ mod tests {
     #[test]
     fn entry_points_tolerant() {
         let e = parse_entry_points("console_scripts\nfoo = pkg.mod:main\n");
-        assert_eq!(e, vec![("console_scripts".to_string(), "foo".to_string(), "pkg.mod:main".to_string())]);
+        assert_eq!(
+            e,
+            vec![(
+                "console_scripts".to_string(),
+                "foo".to_string(),
+                "pkg.mod:main".to_string()
+            )]
+        );
 
         let e = parse_entry_points("[console_scripts]\r\n# comment\r\nfoo = pkg.mod:main\r\nbar = pkg.mod:bar [extra]\r\n\r\n[gui_scripts]\r\n\r\n  baz = pkg.gui:baz\r\n");
         assert_eq!(e.len(), 3);
-        assert_eq!(e[1], ("console_scripts".to_string(), "bar".to_string(), "pkg.mod:bar [extra]".to_string()));
+        assert_eq!(
+            e[1],
+            (
+                "console_scripts".to_string(),
+                "bar".to_string(),
+                "pkg.mod:bar [extra]".to_string()
+            )
+        );
         assert_eq!(e[2].0, "gui_scripts");
         assert_eq!(e[2].1, "baz");
     }
@@ -658,8 +687,11 @@ mod tests {
         {
             let f = fs::File::create(&bad).unwrap();
             let mut z = zip::ZipWriter::new(f);
-            z.start_file("demo-1.0.data/data/METADATA", zip::write::SimpleFileOptions::default())
-                .unwrap();
+            z.start_file(
+                "demo-1.0.data/data/METADATA",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
             z.write_all(b"Name: nope\n").unwrap();
             z.finish().unwrap();
         }
@@ -672,7 +704,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let di = d.path().join("Foo-1.2.dist-info");
         fs::create_dir_all(&di).unwrap();
-        fs::write(di.join("METADATA"), "Name: Foo\nVersion: 1.2\n\nsome text\n").unwrap();
+        fs::write(
+            di.join("METADATA"),
+            "Name: Foo\nVersion: 1.2\n\nsome text\n",
+        )
+        .unwrap();
         let m = read_metadata_from_dist_info(&di).unwrap();
         assert_eq!(m.name, "Foo");
         assert_eq!(m.description.as_deref(), Some("some text"));
@@ -685,9 +721,17 @@ mod tests {
         let di = d.path().join("x-1.0.dist-info");
         fs::create_dir_all(&di).unwrap();
         fs::write(di.join("METADATA"), "Name: X\nVersion: 1.0\n").unwrap();
-        fs::write(di.join("RECORD"), "x.py,sha256=abc,123\n\"pkg/a,b.py\",sha256=def,4\n\n").unwrap();
+        fs::write(
+            di.join("RECORD"),
+            "x.py,sha256=abc,123\n\"pkg/a,b.py\",sha256=def,4\n\n",
+        )
+        .unwrap();
         fs::write(di.join("INSTALLER"), "pip\n").unwrap();
-        fs::write(di.join("direct_url.json"), r#"{"url":"file:///w/x","dir_info":{"editable":true}}"#).unwrap();
+        fs::write(
+            di.join("direct_url.json"),
+            r#"{"url":"file:///w/x","dir_info":{"editable":true}}"#,
+        )
+        .unwrap();
 
         // 同名 dist 只保留一个
         let di2 = d.path().join("x-0.9.dist-info");
@@ -708,8 +752,14 @@ mod tests {
         assert_eq!(ds[1].name, "no-meta");
         assert_eq!(ds[1].version, "3.1");
         // 目录名回退：名字取最短，版本含构建尾巴
-        assert_eq!(split_name_ver("foo-1.0-py3.12"), ("foo".to_string(), "1.0-py3.12".to_string()));
-        assert_eq!(split_name_ver("nodash"), ("nodash".to_string(), String::new()));
+        assert_eq!(
+            split_name_ver("foo-1.0-py3.12"),
+            ("foo".to_string(), "1.0-py3.12".to_string())
+        );
+        assert_eq!(
+            split_name_ver("nodash"),
+            ("nodash".to_string(), String::new())
+        );
         let x = &ds[2];
         assert_eq!(x.name, "x");
         assert_eq!(x.display_name, "X");
@@ -722,10 +772,16 @@ mod tests {
             vec!["x.py".to_string(), "pkg/a,b.py".to_string()]
         );
 
-        let f = find_installed("Foo.Bar_baz", &[d.path().to_path_buf()]).unwrap().unwrap();
+        let f = find_installed("Foo.Bar_baz", &[d.path().to_path_buf()])
+            .unwrap()
+            .unwrap();
         assert_eq!(f.version, "2.0");
-        assert!(find_installed("nope", &[d.path().to_path_buf()]).unwrap().is_none());
-        assert!(list_installed(&[d.path().join("missing")]).unwrap().is_empty());
+        assert!(find_installed("nope", &[d.path().to_path_buf()])
+            .unwrap()
+            .is_none());
+        assert!(list_installed(&[d.path().join("missing")])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -754,10 +810,21 @@ mod tests {
         fs::write(d.path().join("e.pth"), "").unwrap();
         assert!(!list_installed(&[d.path().to_path_buf()]).unwrap()[0].editable);
         // 无 Entry-points 头时用 entry_points.txt 兜底
-        fs::write(di.join("entry_points.txt"), "[console_scripts]\ne = pkg:main\n").unwrap();
+        fs::write(
+            di.join("entry_points.txt"),
+            "[console_scripts]\ne = pkg:main\n",
+        )
+        .unwrap();
         let ds = list_installed(&[d.path().to_path_buf()]).unwrap();
         let raw = ds[0].metadata.entry_points_raw.clone().unwrap();
-        assert_eq!(parse_entry_points(&raw), vec![("console_scripts".to_string(), "e".to_string(), "pkg:main".to_string())]);
+        assert_eq!(
+            parse_entry_points(&raw),
+            vec![(
+                "console_scripts".to_string(),
+                "e".to_string(),
+                "pkg:main".to_string()
+            )]
+        );
     }
 
     #[test]

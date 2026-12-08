@@ -109,7 +109,9 @@ fn take_head(h: &str) -> Result<(&str, Vec<String>, &str)> {
     }
     let nm = &h[..i];
     if !valid_name(nm) {
-        return Err(RipError::Parse(format!("invalid requirement name in '{h}'")));
+        return Err(RipError::Parse(format!(
+            "invalid requirement name in '{h}'"
+        )));
     }
     let mut j = i;
     while j < bs.len() && bs[j].is_ascii_whitespace() {
@@ -157,7 +159,9 @@ fn parse_specs(s: &str) -> Result<SpecifierSet> {
         }
     }
     if !pend.is_empty() {
-        return Err(RipError::Parse(format!("dangling specifier operator in '{s}'")));
+        return Err(RipError::Parse(format!(
+            "dangling specifier operator in '{s}'"
+        )));
     }
     if tk.is_empty() {
         return Ok(SpecifierSet::default());
@@ -252,7 +256,9 @@ impl Requirement {
             }
             let (nm, ex, rest) = take_head(head[..at].trim())?;
             if !rest.trim().is_empty() {
-                return Err(RipError::Parse(format!("unexpected text before '@' in '{s}'")));
+                return Err(RipError::Parse(format!(
+                    "unexpected text before '@' in '{s}'"
+                )));
             }
             rq.name = nm.to_string();
             rq.canonical_name = canon(nm);
@@ -674,9 +680,7 @@ fn eval_cmp(l: &Expr, op: &CmpOp, r: &Expr, env: &MarkerEnv) -> bool {
         _ => return false,
     };
     if matches!(op, CmpOp::In | CmpOp::NotIn) {
-        let hit = rv
-            .to_ascii_lowercase()
-            .contains(&lv.to_ascii_lowercase());
+        let hit = rv.to_ascii_lowercase().contains(&lv.to_ascii_lowercase());
         return if *op == CmpOp::In { hit } else { !hit };
     }
     if let (Ok(x), Ok(y)) = (Version::parse(&lv), Version::parse(&rv)) {
@@ -728,7 +732,10 @@ impl MarkerEnv {
         );
         e.insert("os_name", &info.os_name);
         e.insert("sys_platform", &info.sys_platform);
-        e.insert("platform_system", &plat_system(&info.sys_platform, &info.os_name));
+        e.insert(
+            "platform_system",
+            &plat_system(&info.sys_platform, &info.os_name),
+        );
         e.insert("platform_machine", "");
         e.insert("platform_release", "");
         e.insert("platform_version", "");
@@ -765,7 +772,9 @@ pub fn parse_req_line(line: &str) -> Result<Option<Requirement>> {
     }
     if let Some(t) = edit_target(body) {
         if t.is_empty() {
-            return Err(RipError::Parse(format!("missing path after -e in '{line}'")));
+            return Err(RipError::Parse(format!(
+                "missing path after -e in '{line}'"
+            )));
         }
         return Ok(Some(Requirement {
             canonical_name: String::new(),
@@ -777,7 +786,9 @@ pub fn parse_req_line(line: &str) -> Result<Option<Requirement>> {
         }));
     }
     if body.starts_with('-') {
-        return Err(RipError::Parse(format!("unsupported requirement line '{line}'")));
+        return Err(RipError::Parse(format!(
+            "unsupported requirement line '{line}'"
+        )));
     }
     Ok(Some(Requirement::parse(body)?))
 }
@@ -851,7 +862,10 @@ mod tests {
         let b = Requirement::parse("https://example.com/x-1.0-py3-none-any.whl").unwrap();
         assert_eq!(b.name, "");
         assert_eq!(b.canonical_name, "");
-        assert_eq!(b.url.as_deref(), Some("https://example.com/x-1.0-py3-none-any.whl"));
+        assert_eq!(
+            b.url.as_deref(),
+            Some("https://example.com/x-1.0-py3-none-any.whl")
+        );
         assert_eq!(b.to_string(), "https://example.com/x-1.0-py3-none-any.whl");
     }
 
@@ -917,8 +931,10 @@ mod tests {
         let e = env(&[("python_version", "3.12"), ("sys_platform", "linux")]);
         assert!(mk("sys_platform == \"win32\" or python_version >= \"3.8\"").evaluate(&e));
         // and 优先：A or (B and C) 为 true，若按从左到右则为 false
-        assert!(mk("python_version >= \"3.8\" or sys_platform == \"win32\" and python_version < \"3.0\"")
-            .evaluate(&e));
+        assert!(mk(
+            "python_version >= \"3.8\" or sys_platform == \"win32\" and python_version < \"3.0\""
+        )
+        .evaluate(&e));
         assert!(!mk("sys_platform == \"win32\" and python_version >= \"3.8\"").evaluate(&e));
         assert!(mk("sys_platform == \"linux\" and python_version >= \"3.8\"").evaluate(&e));
         assert!(mk("not sys_platform == \"win32\"").evaluate(&e));
@@ -940,11 +956,19 @@ mod tests {
             assert_eq!(m.to_string(), s, "render {s}");
             assert_eq!(mk(&m.to_string()).to_string(), s, "reparse {s}");
         }
-        let e = env(&[("os_name", "nt"), ("sys_platform", "win32"), ("python_version", "3.12")]);
-        assert!(mk("(python_version >= \"3.8\" or os_name == \"nt\") and sys_platform == \"win32\"")
-            .evaluate(&e));
-        assert!(mk("(os_name == \"posix\" or sys_platform == \"win32\") and python_version >= \"3.8\"")
-            .evaluate(&e));
+        let e = env(&[
+            ("os_name", "nt"),
+            ("sys_platform", "win32"),
+            ("python_version", "3.12"),
+        ]);
+        assert!(mk(
+            "(python_version >= \"3.8\" or os_name == \"nt\") and sys_platform == \"win32\""
+        )
+        .evaluate(&e));
+        assert!(mk(
+            "(os_name == \"posix\" or sys_platform == \"win32\") and python_version >= \"3.8\""
+        )
+        .evaluate(&e));
     }
 
     #[test]
@@ -1012,10 +1036,7 @@ mod tests {
         assert!(parse_req_line("    ").unwrap().is_none());
         assert!(parse_req_line("# c").unwrap().is_none());
         assert!(parse_req_line("   # comment here").unwrap().is_none());
-        assert_eq!(
-            parse_req_line("six>=1.0   #").unwrap().unwrap().name,
-            "six"
-        );
+        assert_eq!(parse_req_line("six>=1.0   #").unwrap().unwrap().name, "six");
 
         let r = parse_req_line("six>=1.0  # comment").unwrap().unwrap();
         assert_eq!(r.name, "six");
@@ -1034,13 +1055,19 @@ mod tests {
         let u = parse_req_line("https://example.com/a.whl#sha256=deadbeef")
             .unwrap()
             .unwrap();
-        assert_eq!(u.url.as_deref(), Some("https://example.com/a.whl#sha256=deadbeef"));
+        assert_eq!(
+            u.url.as_deref(),
+            Some("https://example.com/a.whl#sha256=deadbeef")
+        );
 
         let ed = parse_req_line("-e git+https://example.com/r.git#egg=demo")
             .unwrap()
             .unwrap();
         assert_eq!(ed.name, "");
-        assert_eq!(ed.url.as_deref(), Some("git+https://example.com/r.git#egg=demo"));
+        assert_eq!(
+            ed.url.as_deref(),
+            Some("git+https://example.com/r.git#egg=demo")
+        );
         let ed2 = parse_req_line("--editable ./local-pkg").unwrap().unwrap();
         assert_eq!(ed2.url.as_deref(), Some("./local-pkg"));
 

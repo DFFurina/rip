@@ -151,11 +151,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
             .any(|p| name_matches(p, name))
     }
     fn no_binary(&self, name: &str) -> bool {
-        self.r
-            .opts
-            .no_binary
-            .iter()
-            .any(|p| name_matches(p, name))
+        self.r.opts.no_binary.iter().any(|p| name_matches(p, name))
     }
 
     /// 收集某项目所有可用候选（按版本降序）
@@ -315,13 +311,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
         }
         let dir = wheel_cache_dir();
         let sd = self.r.client.download(s, &dir)?;
-        let whl = crate::core::sdist::build_wheel(
-            &sd,
-            self.r.info,
-            &dir,
-            self.r.opts.quiet,
-            &[],
-        )?;
+        let whl = crate::core::sdist::build_wheel(&sd, self.r.info, &dir, self.r.opts.quiet, &[])?;
         self.built.insert(key.clone(), whl.clone());
         let (md, _) = metadata::read_metadata_from_wheel(&whl)?;
         Ok(md.requires_dist)
@@ -355,7 +345,13 @@ impl<'a, 'b> Ctx<'a, 'b> {
                     continue;
                 }
                 let pre = p.req.specifier.prereleases().unwrap_or(false);
-                if !p.req.specifier.specs.iter().all(|s| s.contains(&c.version, Some(pre))) {
+                if !p
+                    .req
+                    .specifier
+                    .specs
+                    .iter()
+                    .all(|s| s.contains(&c.version, Some(pre)))
+                {
                     return Some(format!(
                         "{} {} {} conflicts with {} {}",
                         p.origin, p.req.canonical_name, p.req.specifier, c.name, c.version_s
@@ -444,10 +440,16 @@ impl<'a, 'b> Ctx<'a, 'b> {
             if let Some(iv) = self.r.installed.get(&name) {
                 if let Ok(v) = Version::parse(iv) {
                     let all_ok = |cs: &[SpecifierSet]| {
-                        cs.iter().all(|s| s.is_empty() || s.specs.iter().all(|sp| sp.contains(&v, Some(true))))
+                        cs.iter().all(|s| {
+                            s.is_empty() || s.specs.iter().all(|sp| sp.contains(&v, Some(true)))
+                        })
                     };
-                    let ok = all_ok(self.constraints.get(&name).map(|x| x.as_slice()).unwrap_or(&[]))
-                        && req_ok_set(&head.req.specifier, &v);
+                    let ok = all_ok(
+                        self.constraints
+                            .get(&name)
+                            .map(|x| x.as_slice())
+                            .unwrap_or(&[]),
+                    ) && req_ok_set(&head.req.specifier, &v);
                     if ok {
                         if let Some(pos) = cands.iter().position(|c| c.version_s == *iv) {
                             let mut c = cands.remove(pos);

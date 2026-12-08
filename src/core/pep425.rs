@@ -336,7 +336,14 @@ mod tests {
     }
 
     fn win() -> InterpInfo {
-        info("nt", "win32", "AMD64", "win-amd64", None, ".cp312-win_amd64.pyd")
+        info(
+            "nt",
+            "win32",
+            "AMD64",
+            "win-amd64",
+            None,
+            ".cp312-win_amd64.pyd",
+        )
     }
 
     fn linux() -> InterpInfo {
@@ -381,7 +388,9 @@ mod tests {
     #[test]
     fn win_rank() {
         let ts = TagSet::for_interp(&win());
-        let a = ts.score_of(&Tag::new("cp312", "cp312", "win_amd64")).unwrap();
+        let a = ts
+            .score_of(&Tag::new("cp312", "cp312", "win_amd64"))
+            .unwrap();
         let b = ts.score_of(&Tag::new("py3", "none", "any")).unwrap();
         assert!(a < b);
         assert!(ts.best_for("py3-none-any").is_some());
@@ -399,7 +408,9 @@ mod tests {
 
     #[test]
     fn win_filename_tag() {
-        assert!(TagSet::for_interp(&win()).best_filename_tag().contains("win_amd64"));
+        assert!(TagSet::for_interp(&win())
+            .best_filename_tag()
+            .contains("win_amd64"));
     }
 
     #[test]
@@ -416,7 +427,11 @@ mod tests {
         let (s, _) = ts
             .best_for("cp36.cp312-abi3.cp312-manylinux1_x86_64.manylinux_2_17_x86_64")
             .unwrap();
-        assert_eq!(s, ts.score_of(&Tag::new("cp312", "cp312", "manylinux_2_17_x86_64")).unwrap());
+        assert_eq!(
+            s,
+            ts.score_of(&Tag::new("cp312", "cp312", "manylinux_2_17_x86_64"))
+                .unwrap()
+        );
     }
 
     #[test]
