@@ -145,7 +145,8 @@ impl<'a, 'b> Ctx<'a, 'b> {
         if let Some(c) = self.cand_cache.get(name) {
             return Ok(c.clone());
         }
-        let mut links = self.r.client.project_files(name).unwrap_or_default();
+        // 索引全挂时要把真实网络错误抛出去，不能被吞成"找不到版本"
+        let mut links = self.r.client.project_files(name)?;
         if let Ok(mut more) = self.r.client.find_links_files(name) {
             links.append(&mut more);
         }

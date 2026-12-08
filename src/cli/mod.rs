@@ -5,7 +5,7 @@ use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// 子命令顺序即 help 顺序（与 pip 一致）
-pub const CMDS: [&str; 18] = [
+pub const CMDS: [&str; 19] = [
     "install",
     "lock",
     "download",
@@ -21,6 +21,7 @@ pub const CMDS: [&str; 18] = [
     "index",
     "wheel",
     "hash",
+    "mirror",
     "completion",
     "debug",
     "help",
@@ -70,11 +71,39 @@ pub struct Cli {
     )]
     pub retries: Option<u32>,
     #[arg(
+        long = "mirror",
+        global = true,
+        value_name = "NAME",
+        help = "Force a named mirror from 'rip mirror list' (rip extension)"
+    )]
+    pub mirror: Option<String>,
+    #[arg(
+        long = "no-mirror-auto",
+        global = true,
+        help = "Use only the primary index; other mirrors are not appended (rip extension)"
+    )]
+    pub no_mirror_auto: bool,
+    #[arg(
         long = "require-virtualenv",
         global = true,
         help = "Allow rip to run only in a virtual environment"
     )]
     pub require_virtualenv: bool,
+    #[arg(
+        short = 'j',
+        long = "jobs",
+        global = true,
+        value_name = "N",
+        help = "Number of parallel download jobs (default 8; 1 = single-threaded download)"
+    )]
+    pub jobs: Option<usize>,
+    #[arg(
+        long = "single-thread",
+        alias = "no-parallel-downloads",
+        global = true,
+        help = "Download one file at a time (same as --jobs 1)"
+    )]
+    pub single_thread: bool,
     #[arg(
         long = "log",
         global = true,
@@ -133,6 +162,8 @@ pub enum Cmd {
     Wheel(WheelArgs),
     /// Compute hashes of package archives
     Hash(HashArgs),
+    /// Manage package index mirrors
+    Mirror(MirrorArgs),
     /// A helper command used for command completion
     Completion(CompletionArgs),
     /// Show information useful for debugging
@@ -546,6 +577,75 @@ pub struct LockArgs {
     pub pre: bool,
     #[command(flatten)]
     pub idx: IdxArgs,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorArgs {
+    #[command(subcommand)]
+    pub cmd: Option<MirrorCmd>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MirrorCmd {
+    /// List mirrors
+    List(MirrorListArgs),
+    /// Add a named mirror
+    Add(MirrorAddArgs),
+    /// Remove a named mirror
+    Remove(MirrorNameArgs),
+    /// Enable a mirror
+    Enable(MirrorNameArgs),
+    /// Disable a mirror
+    Disable(MirrorNameArgs),
+    /// Use a mirror as the default source (and enable it)
+    Use(MirrorNameArgs),
+    /// Speed-test mirrors
+    Test(MirrorTestArgs),
+    /// Show the default source and the request order
+    Current,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorNameArgs {
+    #[arg(value_name = "NAME")]
+    pub name: String,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorListArgs {
+    #[arg(long = "json", help = "Print the mirror store as JSON")]
+    pub json: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorAddArgs {
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    #[arg(value_name = "URL")]
+    pub url: String,
+    #[arg(
+        long = "priority",
+        value_name = "N",
+        default_value_t = 10,
+        allow_negative_numbers = true,
+        help = "Lower is preferred (default 10)"
+    )]
+    pub priority: i32,
+    #[arg(long = "trusted-host", help = "Mark this mirror's host as trusted")]
+    pub trusted_host: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct MirrorTestArgs {
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
+    #[arg(
+        long = "rounds",
+        value_name = "N",
+        default_value_t = 2,
+        help = "Probe each mirror N times and keep the minimum (default 2)"
+    )]
+    pub rounds: usize,
 }
 
 #[derive(Args, Debug)]

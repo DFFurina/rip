@@ -2,7 +2,8 @@
 use crate::cli::{
     CacheArgs, CacheCmd, Cli, Cmd, CompletionArgs, ConfigArgs, DebugArgs, DownloadArgs, FreezeArgs,
     HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs, InstallArgs, ListArgs,
-    ListFormat, LockArgs, SearchArgs, ShowArgs, UninstallArgs, WheelArgs, CMDS,
+    ListFormat, LockArgs, MirrorArgs, MirrorCmd, SearchArgs, ShowArgs, UninstallArgs, WheelArgs,
+    CMDS,
 };
 use crate::core::config::{self, Config};
 use crate::core::error::{fail, Result, RipError};
@@ -12,6 +13,7 @@ use crate::core::install::{
     FreezeOptions, InstallOptions, Installer,
 };
 use crate::core::metadata::{self, InstalledDist};
+use crate::core::mirrors::{self, Mirror, MirrorSpeed, MirrorStore};
 use crate::core::pep425::TagSet;
 use crate::core::pep440::Version;
 use crate::core::pep508::{self, MarkerEnv, Requirement};
@@ -42,6 +44,11 @@ struct Opts {
     no_cache: bool,
     quiet: bool,
     verbose: u8,
+    jobs: usize,
+    /// --mirror / RIP_MIRROR：强制使用的命名源
+    mirror: Option<String>,
+    /// 本次实际当主源的命名源（None = 显式 URL 或无主源，不回写）
+    mirror_main: Option<String>,
 }
 
 /// 运行环境：解释器 + tag 表 + 索引客户端 + 缓存
@@ -91,17 +98,9 @@ fn split_ctrl(v: &[String]) -> Vec<String> {
     out
 }
 
-fn opts_of(c: &Cli, ix: &IdxArgs) -> Opts {
+fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
     let cfg = Config::load(config_file().as_deref(), c.isolated);
     let g = |k: &str| cfg.get(k);
-    let mut index_url = ix
-        .index_url
-        .clone()
-        .or_else(|| g("global.index-url"))
-        .unwrap_or_else(|| "https://pypi.org/simple".to_string());
-    if ix.no_index {
-        index_url.clear();
-    }
     let pick = |cli: &[String], key: &str| -> Vec<String> {
         if cli.is_empty() {
             cfg.get_all(key)
@@ -109,6 +108,32 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Opts {
             cli.to_vec()
         }
     };
+    // 命名镜像源：--mirror > RIP_MIRROR；--no-mirror-auto 等价 auto=false
+    let forced = c
+        .mirror
+        .clone()
+        .or_else(|| {
+            if c.isolated {
+                None
+            } else {
+                std::env::var("RIP_MIRROR").ok()
+            }
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut store = MirrorStore::load();
+    if c.no_mirror_auto || cfg.bool_of("global.no-mirror-auto").unwrap_or(false) {
+        store.auto = false;
+    }
+    let explicit = ix.index_url.clone().or_else(|| g("global.index-url"));
+    let user_extras = pick(&ix.extra_index_urls, "global.extra-index-url");
+    let sel = pick_index(
+        &store,
+        forced.as_deref(),
+        explicit.as_deref(),
+        ix.no_index,
+        &user_extras,
+    )?;
     let timeout = c
         .timeout
         .map(|t| t.round().max(1.0) as u64)
@@ -122,16 +147,34 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Opts {
         .retries
         .or_else(|| g("global.retries").and_then(|v| v.trim().parse().ok()))
         .unwrap_or(5);
-    let extras = pick(&ix.extra_index_urls, "global.extra-index-url");
     let find_links = pick(&ix.find_links, "global.find-links");
-    let trusted = pick(&ix.trusted_hosts, "global.trusted-host");
+    let mut trusted = pick(&ix.trusted_hosts, "global.trusted-host");
+    // trusted_host 的镜像源自动进 trusted-host
+    for h in &sel.trusted {
+        if !trusted.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            trusted.push(h.clone());
+        }
+    }
     let only_binary = split_ctrl(&ix.only_binary);
     let no_binary = split_ctrl(&ix.no_binary);
     let proxy = c.proxy.clone().or_else(|| g("global.proxy"));
     let no_cache = c.no_cache_dir || cfg.bool_of("global.no-cache-dir").unwrap_or(false);
-    Opts {
-        index_url,
-        extras,
+    // -j/--jobs > RIP_JOBS > 默认；--single-thread 等价 --jobs 1
+    let env_jobs = if c.isolated {
+        None
+    } else {
+        std::env::var("RIP_JOBS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    };
+    let jobs = if c.single_thread {
+        1
+    } else {
+        c.jobs.or(env_jobs).unwrap_or(IndexConfig::default().jobs)
+    };
+    Ok(Opts {
+        index_url: sel.url,
+        extras: sel.extras,
         find_links,
         trusted,
         only_binary,
@@ -142,7 +185,111 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Opts {
         no_cache,
         quiet: c.quiet > 0,
         verbose: c.verbose,
+        jobs,
+        mirror: forced,
+        mirror_main: sel.main,
         cfg,
+    })
+}
+
+/// 主源选择结果
+struct IndexPick {
+    url: String,
+    extras: Vec<String>,
+    /// 实际当主源的命名源（显式 URL 主源为 None）
+    main: Option<String>,
+    /// 用到的镜像源里 trusted_host 的 host
+    trusted: Vec<String>,
+}
+
+/// 主源与额外源：--mirror > 显式 -i > ordered() 首个；auto=false 时只留主源
+fn pick_index(
+    st: &MirrorStore,
+    forced: Option<&str>,
+    explicit: Option<&str>,
+    no_index: bool,
+    user_extras: &[String],
+) -> Result<IndexPick> {
+    if no_index {
+        // --no-index：一个镜像源都不许塞
+        return Ok(IndexPick {
+            url: String::new(),
+            extras: user_extras.to_vec(),
+            main: None,
+            trusted: Vec::new(),
+        });
+    }
+    let forced_m = match forced {
+        Some(n) => {
+            Some(mirrors::resolve(st, n).ok_or_else(|| fail(format!("no such mirror: {n}")))?)
+        }
+        None => None,
+    };
+    let ord = st.ordered(forced);
+    let named = |m: &Mirror| -> Option<String> {
+        if st.get(&m.name).is_some() {
+            Some(m.name.clone())
+        } else {
+            None
+        }
+    };
+    let (url, main) = match (&forced_m, explicit) {
+        (Some(m), _) => (m.url.clone(), named(m)),
+        (None, Some(u)) => (u.trim_end_matches('/').to_string(), None),
+        (None, None) => match ord.first() {
+            Some(m) => (m.url.clone(), named(m)),
+            None => ("https://pypi.org/simple".to_string(), None),
+        },
+    };
+    // 镜像主源时其余源作额外源；显式主源时全部镜像源都是额外源
+    let from_ord = forced_m.is_none() && explicit.is_none();
+    let skip = if from_ord { 1 } else { 0 };
+    let mut extras: Vec<String> = Vec::new();
+    let mut trusted: Vec<String> = Vec::new();
+    if st.auto {
+        for m in ord.iter().skip(skip) {
+            if m.url != url && !extras.contains(&m.url) {
+                extras.push(m.url.clone());
+            }
+            collect_trusted(m, &mut trusted);
+        }
+    }
+    if let Some(m) = &forced_m {
+        collect_trusted(m, &mut trusted);
+    }
+    // 被 --mirror 顶掉的显式 -i 也不丢
+    if let (Some(_), Some(u)) = (&forced_m, explicit) {
+        let u = u.trim_end_matches('/').to_string();
+        if u != url && !extras.contains(&u) {
+            extras.push(u);
+        }
+    }
+    for u in user_extras {
+        let u = u.trim().to_string();
+        if !u.is_empty() && !extras.contains(&u) {
+            extras.push(u);
+        }
+    }
+    Ok(IndexPick {
+        url,
+        extras,
+        main,
+        trusted,
+    })
+}
+
+/// trusted_host 的源贡献 host
+fn collect_trusted(m: &Mirror, out: &mut Vec<String>) {
+    if !m.trusted_host {
+        return;
+    }
+    let h = url::Url::parse(&m.url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()));
+    if let Some(h) = h {
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(&h)) {
+            out.push(h);
+        }
     }
 }
 
@@ -158,12 +305,34 @@ fn ix_config(o: &Opts) -> IndexConfig {
         quiet: o.quiet,
         user_agent: format!("rip/{VER}"),
         proxy: o.proxy.clone(),
+        jobs: o.jobs,
+    }
+}
+
+/// -v 时报告下载并发度
+fn note_jobs(o: &Opts) {
+    if o.verbose == 0 {
+        return;
+    }
+    if o.jobs <= 1 {
+        eprintln!("  Using single-threaded downloads");
+    } else {
+        eprintln!("  Using {} parallel downloads", o.jobs);
+    }
+}
+
+/// 取并行下载结果里的第 i 项；缺失或失败都转成错误
+fn got_at(r: &[Result<PathBuf>], i: usize) -> Result<PathBuf> {
+    match r.get(i) {
+        Some(Ok(p)) => Ok(p.clone()),
+        Some(Err(e)) => Err(RipError::msg(e.to_string())),
+        None => Err(RipError::msg("ERROR: missing download result")),
     }
 }
 
 /// 读配置、探测解释器、建索引客户端
 fn boot(c: &Cli, ix: &IdxArgs) -> Result<Env> {
-    let o = opts_of(c, ix);
+    let o = opts_of(c, ix)?;
     let exe = pyenv::find_python(c.python.as_deref())?;
     let info = pyenv::probe(&exe)?;
     let need = c.require_virtualenv || o.cfg.bool_of("global.require-virtualenv").unwrap_or(false);
@@ -193,6 +362,18 @@ fn note(o: &Opts, s: &str) {
 
 fn warn(s: &str) {
     eprintln!("WARNING: {s}");
+}
+
+/// 把本次主源的实际结果写回 mirrors.json（只记成败，不动测速值；显式 URL 主源不记）
+fn mark_main(o: &Opts, ok: bool) {
+    let Some(name) = o.mirror_main.as_deref() else {
+        return;
+    };
+    let mut st = MirrorStore::load();
+    st.mark(name, ok, None);
+    if let Err(e) = st.save() {
+        warn(&e.to_string());
+    }
 }
 
 /// 1021 -> "1.0 kB"（十进制单位，与 pip 一致）
@@ -467,6 +648,7 @@ pub fn dispatch(c: Cli) -> Result<i32> {
         Cmd::Index(a) => cmd_index(&c, a),
         Cmd::Wheel(a) => cmd_wheel(&c, a),
         Cmd::Hash(a) => cmd_hash(a),
+        Cmd::Mirror(a) => cmd_mirror(&c, a),
         Cmd::Completion(a) => cmd_completion(a),
         Cmd::Debug(a) => cmd_debug(&c, a),
         Cmd::Help(a) => cmd_help(a),
@@ -507,6 +689,10 @@ fn make_resolver<'a>(e: &'a Env, inst: &[InstalledDist], opts: ResolveOptions) -
 
 /// 解析失败时，把「完全没有候选」的包按 pip 的两行错误报出来
 fn resolve_fail(resv: &Resolver<'_>, pending: &[Requirement], err: RipError) -> RipError {
+    // 网络/索引类错误直接透传，别再包装成"找不到版本"
+    if matches!(err, RipError::Http(_)) {
+        return err;
+    }
     let mut miss: Vec<String> = Vec::new();
     for rq in pending {
         let nm = if rq.name.is_empty() {
@@ -667,6 +853,8 @@ fn build_plans(
     dry: bool,
 ) -> Result<Vec<Plan>> {
     let mut plans: Vec<Plan> = Vec::new();
+    // 先按解析顺序打印，再并行取回远端 wheel；sdist 仍需本地构建，走 materialize
+    let mut wl: Vec<FileLink> = Vec::new();
     for rd in dists {
         if let Some(ver) = &rd.already_satisfied {
             if rd.requested {
@@ -681,6 +869,23 @@ fn build_plans(
             continue;
         }
         eprintln!("Collecting {}", rd.display_name);
+        if rd.local_path.is_none() && !dry {
+            if let Some(lnk) = &rd.link {
+                if !lnk.is_sdist() {
+                    if e.cache.has_wheel(&lnk.filename) {
+                        eprintln!("  Using cached {}", lnk.filename);
+                    }
+                    wl.push(lnk.clone());
+                }
+            }
+        }
+    }
+    let got = e.client.download_many(&wl, &e.cache.wheel_dir());
+    let mut gi = 0usize;
+    for rd in dists {
+        if rd.already_satisfied.is_some() {
+            continue;
+        }
         let mut whl = rd.local_path.clone();
         let mut hash: Option<String> = None;
         if whl.is_none() {
@@ -690,7 +895,12 @@ fn build_plans(
                     .iter()
                     .find(|(a, _)| a.eq_ignore_ascii_case("sha256"))
                     .map(|(_, v)| format!("sha256={v}"));
-                whl = materialize(e, lnk, dry, no_iso)?;
+                if lnk.is_sdist() || dry {
+                    whl = materialize(e, lnk, dry, no_iso)?;
+                } else {
+                    whl = Some(got_at(&got, gi)?);
+                    gi += 1;
+                }
             }
         }
         if let Some(w) = &whl {
@@ -820,12 +1030,22 @@ fn build_plans(
 
 fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
     let e = boot(c, &a.idx)?;
+    let r = install_run(&e, a);
+    if !a.dry_run {
+        mark_main(&e.o, r.is_ok());
+    }
+    r
+}
+
+/// install 主体（boot 之后）
+fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
     // venv 里 user site 不可见，pip 无条件在这里报错（早于"已满足"判定）
     if a.user && e.info.in_venv {
         return Err(fail(
             "Can not perform a '--user' install. User site-packages are not visible in this virtualenv.",
         ));
     }
+    note_jobs(&e.o);
     let tgt = a.target.clone();
     let prefix = a
         .prefix
@@ -895,12 +1115,12 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
         no_binary: e.o.no_binary.clone(),
         quiet: e.o.quiet,
     };
-    let resv = make_resolver(&e, &inst, opts);
+    let resv = make_resolver(e, &inst, opts);
     let dists = match resv.resolve(&pending) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &pending, err)),
     };
-    let plans = build_plans(&e, &dists, &locs, a.no_build_isolation, a.dry_run)?;
+    let plans = build_plans(e, &dists, &locs, a.no_build_isolation, a.dry_run)?;
 
     if a.dry_run {
         if !plans.is_empty() {
@@ -1088,6 +1308,14 @@ fn ignored_flags(a: &DownloadArgs) -> Vec<&'static str> {
 
 fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
     let e = boot(c, &a.idx)?;
+    let r = download_run(&e, a);
+    mark_main(&e.o, r.is_ok());
+    r
+}
+
+/// download 主体（boot 之后）
+fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
+    note_jobs(&e.o);
     for f in ignored_flags(a) {
         warn(&format!(
             "{f} ignored (cross-platform download is not supported)"
@@ -1106,21 +1334,32 @@ fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
         no_binary: e.o.no_binary.clone(),
         quiet: e.o.quiet,
     };
-    let resv = make_resolver(&e, &inst, opts);
+    let resv = make_resolver(e, &inst, opts);
     let dists = match resv.resolve(&roots) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
     };
     std::fs::create_dir_all(&a.dest)?;
+    // 先按解析顺序打印，再并行取回
+    let mut ls: Vec<FileLink> = Vec::new();
     for rd in &dists {
         eprintln!("Collecting {}", rd.display_name);
         if let Some(lnk) = &rd.link {
             if e.cache.has_wheel(&lnk.filename) {
                 eprintln!("  Using cached {}", lnk.filename);
             }
-            let p = e.client.download(lnk, &a.dest)?;
-            println!("Saved {}", p.display());
+            ls.push(lnk.clone());
         }
+    }
+    let got = e.client.download_many(&ls, &a.dest);
+    let mut i = 0usize;
+    for rd in &dists {
+        if rd.link.is_none() {
+            continue;
+        }
+        let p = got_at(&got, i)?;
+        i += 1;
+        println!("Saved {}", p.display());
     }
     for lo in &locs {
         match lo {
@@ -1145,6 +1384,14 @@ fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
 
 fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
     let e = boot(c, &a.idx)?;
+    let r = wheel_run(&e, a);
+    mark_main(&e.o, r.is_ok());
+    r
+}
+
+/// wheel 主体（boot 之后）
+fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
+    note_jobs(&e.o);
     std::fs::create_dir_all(&a.wheel_dir)?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
@@ -1158,29 +1405,52 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
         quiet: e.o.quiet,
         ..Default::default()
     };
-    let resv = make_resolver(&e, &inst, opts);
+    let resv = make_resolver(e, &inst, opts);
     let dists = match resv.resolve(&roots) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
     };
     let mut whls: Vec<PathBuf> = Vec::new();
+    // 先按解析顺序打印并收集链接：wheel 直下，sdist 先进缓存再本地构建
+    let mut wl: Vec<FileLink> = Vec::new();
+    let mut sl: Vec<FileLink> = Vec::new();
     for rd in &dists {
         eprintln!("Collecting {}", rd.display_name);
+        if rd.local_path.is_none() {
+            if let Some(lnk) = &rd.link {
+                if lnk.is_sdist() {
+                    sl.push(lnk.clone());
+                } else {
+                    if e.cache.has_wheel(&lnk.filename) {
+                        eprintln!("  Using cached {}", lnk.filename);
+                    }
+                    wl.push(lnk.clone());
+                }
+            }
+        }
+    }
+    let got_w = e.client.download_many(&wl, &e.cache.wheel_dir());
+    let got_s = e.client.download_many(&sl, &e.cache.http_dir());
+    let (mut wi, mut si) = (0usize, 0usize);
+    for rd in &dists {
         if let Some(w) = &rd.local_path {
             whls.push(w.clone());
-        } else if let Some(lnk) = &rd.link {
-            if lnk.is_sdist() {
-                let nm = resolver::sdist_parts(&lnk.filename)
-                    .map(|x| x.0)
-                    .unwrap_or_default();
-                let arc = e.client.download(lnk, &e.cache.http_dir())?;
-                whls.push(build_local(&e, &arc, a.no_build_isolation, &nm)?);
-            } else {
-                if e.cache.has_wheel(&lnk.filename) {
-                    eprintln!("  Using cached {}", lnk.filename);
-                }
-                whls.push(e.client.download(lnk, &e.cache.wheel_dir())?);
-            }
+            continue;
+        }
+        let lnk = match &rd.link {
+            Some(l) => l,
+            None => continue,
+        };
+        if lnk.is_sdist() {
+            let nm = resolver::sdist_parts(&lnk.filename)
+                .map(|x| x.0)
+                .unwrap_or_default();
+            let arc = got_at(&got_s, si)?;
+            si += 1;
+            whls.push(build_local(e, &arc, a.no_build_isolation, &nm)?);
+        } else {
+            whls.push(got_at(&got_w, wi)?);
+            wi += 1;
         }
     }
     for lo in &locs {
@@ -1192,17 +1462,17 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let nm = resolver::sdist_parts(&f).map(|x| x.0).unwrap_or(f);
-                whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
+                whls.push(build_local(e, p, a.no_build_isolation, &nm)?);
             }
             Local::Dir(p) => {
                 let nm = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
+                whls.push(build_local(e, p, a.no_build_isolation, &nm)?);
             }
             Local::WheelUrl(lnk) => {
-                if let Some(p) = materialize(&e, lnk, false, a.no_build_isolation)? {
+                if let Some(p) = materialize(e, lnk, false, a.no_build_isolation)? {
                     whls.push(p);
                 }
             }
@@ -1684,7 +1954,7 @@ fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
 // ---------------- cache ----------------
 
 fn cmd_cache(c: &Cli, a: &CacheArgs) -> Result<i32> {
-    let o = opts_of(c, &IdxArgs::default());
+    let o = opts_of(c, &IdxArgs::default())?;
     let cache = Cache::open(o.no_cache);
     match &a.cmd {
         CacheCmd::Dir => {
@@ -1902,7 +2172,7 @@ fn print_search(body: &str) {
 }
 
 fn cmd_search(c: &Cli, a: &SearchArgs) -> Result<i32> {
-    let o = opts_of(c, &IdxArgs::default());
+    let o = opts_of(c, &IdxArgs::default())?;
     if a.query.is_empty() {
         return Err(fail("Missing argument 'QUERY'"));
     }
@@ -2138,6 +2408,172 @@ fn cmd_help(a: &HelpArgs) -> Result<i32> {
     Ok(0)
 }
 
+// ---------------- mirror ----------------
+
+/// 落盘并报告写入位置
+fn save_store(st: &MirrorStore) -> Result<()> {
+    st.save()?;
+    println!("Writing to {}", MirrorStore::path()?.display());
+    Ok(())
+}
+
+/// Note 列：只知成功/失败，没测过就是 -
+fn note_of(m: &Mirror) -> String {
+    match m.last_ok {
+        Some(true) => "ok".to_string(),
+        Some(false) => "fail".to_string(),
+        None => "-".to_string(),
+    }
+}
+
+fn is_default(st: &MirrorStore, m: &Mirror) -> bool {
+    st.default
+        .as_deref()
+        .map(|d| d.eq_ignore_ascii_case(&m.name))
+        .unwrap_or(false)
+}
+
+/// list 表格的表头与行
+fn mirror_rows(st: &MirrorStore) -> (Vec<String>, Vec<Vec<String>>) {
+    let headers: Vec<String> = [
+        "Name", "URL", "Priority", "Enabled", "Last ms", "Note", "Default",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let rows: Vec<Vec<String>> = st
+        .mirrors
+        .iter()
+        .map(|m| {
+            vec![
+                m.name.clone(),
+                m.url.clone(),
+                m.priority.to_string(),
+                if m.enabled { "yes" } else { "no" }.to_string(),
+                m.last_ms
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                note_of(m),
+                if is_default(st, m) { "*" } else { "" }.to_string(),
+            ]
+        })
+        .collect();
+    (headers, rows)
+}
+
+/// 最快的源（全失败时 None）
+fn fastest_of(r: &[MirrorSpeed]) -> Option<&MirrorSpeed> {
+    r.iter()
+        .filter(|s| s.ms.is_some())
+        .min_by_key(|s| s.ms.unwrap_or(u64::MAX))
+}
+
+fn cmd_mirror(c: &Cli, a: &MirrorArgs) -> Result<i32> {
+    let mut st = MirrorStore::load();
+    match &a.cmd {
+        None | Some(MirrorCmd::List(_)) => {
+            if matches!(&a.cmd, Some(MirrorCmd::List(l)) if l.json) {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+                return Ok(0);
+            }
+            let (h, r) = mirror_rows(&st);
+            print!("{}", format_table(&h, &r));
+        }
+        Some(MirrorCmd::Add(x)) => {
+            if st.get(&x.name).is_some() {
+                return Err(fail(format!("mirror '{}' already exists", x.name)));
+            }
+            let m = Mirror {
+                name: x.name.clone(),
+                url: x.url.clone(),
+                priority: x.priority,
+                trusted_host: x.trusted_host,
+                ..Default::default()
+            };
+            st.add(m).map_err(|e| fail(e.to_string()))?;
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Remove(x)) => {
+            missing(&st, &x.name)?;
+            st.remove(&x.name)?;
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Enable(x)) => {
+            missing(&st, &x.name)?;
+            st.set_enabled(&x.name, true)?;
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Disable(x)) => {
+            missing(&st, &x.name)?;
+            st.set_enabled(&x.name, false)?;
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Use(x)) => {
+            let real = match st.get(&x.name) {
+                Some(m) => m.name.clone(),
+                None => return Err(fail(format!("no such mirror: {}", x.name))),
+            };
+            st.default = Some(real);
+            st.auto = true;
+            st.set_enabled(&x.name, true)?;
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Test(x)) => {
+            let rounds = x.rounds.max(1);
+            // --timeout 取全局那个；没给就当测速默认 6 秒
+            let timeout = c.timeout.map(|t| t.round().max(1.0) as u64).unwrap_or(6);
+            if let Some(n) = x.name.as_deref() {
+                missing(&st, n)?;
+            }
+            let n = match x.name.as_deref() {
+                Some(_) => 1,
+                None => st.mirrors.iter().filter(|m| m.enabled).count(),
+            };
+            println!("Testing {n} mirrors (timeout {timeout}s, rounds {rounds})");
+            let sp = st.speed_test(x.name.as_deref(), timeout, rounds)?;
+            let headers: Vec<String> = ["Name", "URL", "ms", "Note"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let rows: Vec<Vec<String>> = sp
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.name.clone(),
+                        s.url.clone(),
+                        s.ms.map(|v| v.to_string())
+                            .unwrap_or_else(|| "-".to_string()),
+                        s.note.clone(),
+                    ]
+                })
+                .collect();
+            print!("{}", format_table(&headers, &rows));
+            match fastest_of(&sp) {
+                Some(s) => println!("Fastest: {} ({} ms)", s.name, s.ms.unwrap_or(0)),
+                None => println!("Fastest: none"),
+            }
+            save_store(&st)?;
+        }
+        Some(MirrorCmd::Current) => {
+            println!("Default: {}", st.default.as_deref().unwrap_or("none"));
+            println!("Auto:    {}", if st.auto { "on" } else { "off" });
+            println!("Order:");
+            for (i, m) in st.ordered(None).iter().enumerate() {
+                println!("  {}. {:<9} {}", i + 1, m.name, m.url);
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// 源不存在就报 pip 风格错误
+fn missing(st: &MirrorStore, name: &str) -> Result<()> {
+    if st.get(name).is_none() {
+        return Err(fail(format!("no such mirror: {name}")));
+    }
+    Ok(())
+}
+
 // ---------------- 测试 ----------------
 
 #[cfg(test)]
@@ -2225,6 +2661,106 @@ mod tests {
         assert_eq!(c, "-32500");
         assert_eq!(m, "disabled");
         assert!(xmlrpc_fault("<methodResponse></methodResponse>").is_none());
+    }
+
+    #[test]
+    fn mirror_pick_rules() {
+        let st = MirrorStore::builtin();
+        // 没给 -i：ordered() 首个当主源，其余进 extra
+        let p = pick_index(&st, None, None, false, &[]).unwrap();
+        assert_eq!(p.url, "https://pypi.org/simple");
+        assert_eq!(p.main.as_deref(), Some("pypi"));
+        assert_eq!(p.extras.len(), 5);
+        // --mirror 强制该源当主源，它自己不重复进 extra
+        let p2 = pick_index(&st, Some("tsinghua"), None, false, &[]).unwrap();
+        assert_eq!(p2.url, "https://pypi.tuna.tsinghua.edu.cn/simple");
+        assert_eq!(p2.main.as_deref(), Some("tsinghua"));
+        assert!(!p2.extras.contains(&p2.url));
+        assert!(pick_index(&st, Some("nope"), None, false, &[]).is_err());
+        // 显式 -i：主源是裸 URL 不记名，镜像源全进 extra，用户 extra 排最后
+        let p3 = pick_index(
+            &st,
+            None,
+            Some("https://example.com/simple/"),
+            false,
+            &["https://u.example/simple".to_string()],
+        )
+        .unwrap();
+        assert_eq!(p3.url, "https://example.com/simple");
+        assert_eq!(p3.main, None);
+        assert_eq!(p3.extras.len(), 7);
+        assert_eq!(p3.extras.last().unwrap(), "https://u.example/simple");
+        // --no-index：一个镜像源都不塞
+        let p4 = pick_index(&st, None, None, true, &[]).unwrap();
+        assert!(p4.url.is_empty() && p4.extras.is_empty() && p4.main.is_none());
+        // auto=false：只用主源
+        let mut off = MirrorStore::builtin();
+        off.auto = false;
+        let p5 = pick_index(&off, None, None, false, &[]).unwrap();
+        assert!(p5.extras.is_empty());
+        assert_eq!(p5.main.as_deref(), Some("pypi"));
+        // trusted_host 的源把 host 带进 trusted
+        let mut tr = MirrorStore::builtin();
+        tr.mirrors[1].trusted_host = true;
+        let p6 = pick_index(&tr, Some("tsinghua"), None, false, &[]).unwrap();
+        assert_eq!(p6.trusted, vec!["pypi.tuna.tsinghua.edu.cn".to_string()]);
+    }
+
+    #[test]
+    fn mirror_table_shape() {
+        let mut st = MirrorStore::builtin();
+        st.mirrors[0].last_ms = Some(3);
+        st.mirrors[0].last_ok = Some(true);
+        st.mirrors[1].last_ok = Some(false);
+        let (h, r) = mirror_rows(&st);
+        assert_eq!(h[0], "Name");
+        assert_eq!(h[6], "Default");
+        assert_eq!(r.len(), st.mirrors.len());
+        assert_eq!(r[0][4], "3");
+        assert_eq!(r[0][5], "ok");
+        assert_eq!(r[0][6], "*");
+        assert_eq!(r[1][4], "-");
+        assert_eq!(r[1][5], "fail");
+        assert_eq!(r[1][6], "");
+        assert_eq!(format_table(&h, &r).lines().count(), r.len() + 2);
+        let j = serde_json::to_string_pretty(&st).unwrap();
+        assert!(j.contains("\"auto\": true"));
+    }
+
+    #[test]
+    fn fastest_pick() {
+        let r = vec![
+            MirrorSpeed {
+                name: "a".into(),
+                url: "u".into(),
+                ms: Some(50),
+                ok: true,
+                note: "ok".into(),
+            },
+            MirrorSpeed {
+                name: "b".into(),
+                url: "u".into(),
+                ms: None,
+                ok: false,
+                note: "timeout".into(),
+            },
+            MirrorSpeed {
+                name: "c".into(),
+                url: "u".into(),
+                ms: Some(10),
+                ok: true,
+                note: "ok".into(),
+            },
+        ];
+        assert_eq!(fastest_of(&r).unwrap().name, "c");
+        let bad = MirrorSpeed {
+            name: "d".into(),
+            url: "u".into(),
+            ms: None,
+            ok: false,
+            note: "dns".into(),
+        };
+        assert!(fastest_of(&[bad]).is_none());
     }
 
     #[test]

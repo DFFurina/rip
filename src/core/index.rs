@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// 判断两个路径是否指向同一个文件（含规范化回退）
@@ -24,6 +26,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 const SIMPLE_ACCEPT: &str = "application/vnd.pypi.simple.v1+json, text/html;q=0.1";
+
+/// 单文件分块下载的启用门槛（4 MiB）与分段粒度（1 MiB）
+const PART_MIN: u64 = 4 * 1024 * 1024;
+const PART_CHUNK: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Default)]
 pub struct FileLink {
@@ -83,6 +89,8 @@ pub struct IndexConfig {
     pub quiet: bool,
     pub user_agent: String,
     pub proxy: Option<String>,
+    /// 下载并发度；<=1 为经典单线程
+    pub jobs: usize,
 }
 
 impl Default for IndexConfig {
@@ -98,6 +106,7 @@ impl Default for IndexConfig {
             quiet: false,
             user_agent: format!("rip/{}", env!("CARGO_PKG_VERSION")),
             proxy: None,
+            jobs: 8,
         }
     }
 }
@@ -120,6 +129,8 @@ impl IndexClient {
     }
 
     /// 聚合所有 index，返回该项目的全部候选文件（按 url 去重）
+    ///
+    /// 逐源请求：单源失败只记一条 WARNING，任意一源成功就返回 Ok；全部源失败才 Err。
     pub fn project_files(&self, name: &str) -> Result<Vec<FileLink>> {
         let c = canon(name);
         let mut out: Vec<FileLink> = Vec::new();
@@ -127,17 +138,41 @@ impl IndexClient {
         let mut idxs: Vec<String> = Vec::new();
         idxs.push(self.cfg.index_url.clone());
         idxs.extend(self.cfg.extra_index_urls.iter().cloned());
+        let mut bad: Vec<(String, String)> = Vec::new();
+        let mut ok = 0usize;
         for base in idxs {
+            // 空源（--no-index 会清空 index_url）不算一个源
+            let base = base.trim().to_string();
+            if base.is_empty() {
+                continue;
+            }
             let page = join_url(&base, &format!("{c}/"));
-            match self.page_files(&page)? {
-                Some(ls) => push_uniq(&mut out, &mut seen, ls),
-                // 该 index 上没有这个项目，记一条到 stderr
-                None => {
+            match self.page_files(&page) {
+                Ok(Some(ls)) => {
+                    ok += 1;
+                    push_uniq(&mut out, &mut seen, ls);
+                }
+                // 该源上没有这个项目：算成功源
+                Ok(None) => {
+                    ok += 1;
                     if !self.cfg.quiet {
                         eprintln!("  no project {c} on {base}");
                     }
                 }
+                Err(e) => bad.push((base, brief(&e.to_string()))),
             }
+        }
+        if !self.cfg.quiet {
+            for (u, w) in &bad {
+                eprintln!("WARNING: {u}: {w}");
+            }
+        }
+        if ok == 0 && !bad.is_empty() {
+            let mut m = String::from("ERROR: all indexes failed");
+            for (u, w) in &bad {
+                m.push_str(&format!("\n  {u}: {w}"));
+            }
+            return Err(RipError::Http(m));
         }
         Ok(out)
     }
@@ -203,10 +238,25 @@ impl IndexClient {
             }
             let _ = fs::remove_file(&cp);
         }
+        // 分块并行：成功则 .part 已就绪，命中校验后落盘；否则回退单流
+        let mut said = false;
+        if self.cfg.jobs >= 2 && self.dl_parts(lnk, &dst, &fname, &mut said) {
+            let tmp = dst.with_file_name(format!(".{fname}.part"));
+            let hit = match want.as_deref() {
+                Some(w) => sha256_file(&tmp).map(|g| g == w).unwrap_or(false),
+                None => true,
+            };
+            if hit {
+                fs::rename(&tmp, &dst)?;
+                self.cache.store_wheel(&dst)?;
+                return Ok(dst);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
         let mut last: Option<RipError> = None;
         // 哈希不符时降级重试一次
         for att in 0..2 {
-            match self.dl_once(lnk, &fname) {
+            match self.dl_once(lnk, &fname, said) {
                 Ok(body) => {
                     if let Some(w) = want.as_deref() {
                         if sha256_hex(&body) != w {
@@ -232,6 +282,204 @@ impl IndexClient {
             }
         }
         Err(last.unwrap_or_else(|| RipError::Msg(format!("ERROR: failed to download {fname}"))))
+    }
+
+    /// 并行下载多个文件到 dir；jobs<=1 时按顺序串行下载。返回与 links 等长的结果（顺序与入参一致）
+    pub fn download_many(&self, links: &[FileLink], dir: &std::path::Path) -> Vec<Result<PathBuf>> {
+        let n = links.len();
+        let jobs = self.cfg.jobs.max(1).min(n.max(1));
+        if jobs <= 1 {
+            return links.iter().map(|l| self.download(l, dir)).collect();
+        }
+        let next = AtomicUsize::new(0);
+        let done: Mutex<Vec<(usize, Result<PathBuf>)>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..jobs {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    // 单个任务 panic 只能变成一条 Err，不能带崩进程
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        self.download(&links[i], dir)
+                    }))
+                    .unwrap_or_else(|_| {
+                        Err(RipError::Msg(format!(
+                            "ERROR: download panicked: {}",
+                            links[i].filename
+                        )))
+                    });
+                    let mut g = done.lock().unwrap_or_else(|p| p.into_inner());
+                    g.push((i, r));
+                });
+            }
+        });
+        let mut out: Vec<Option<Result<PathBuf>>> = Vec::new();
+        out.resize_with(n, || None);
+        for (i, r) in done.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(r);
+            }
+        }
+        out.into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                r.unwrap_or_else(|| {
+                    Err(RipError::Msg(format!(
+                        "ERROR: download lost: {}",
+                        links[i].filename
+                    )))
+                })
+            })
+            .collect()
+    }
+
+    /// 单文件分块并行写入 <dst>.part；条件不满足或任一步失败返回 false，且不留临时文件
+    /// said：已打印过 Downloading 时置位，回退单流不再重复打印
+    fn dl_parts(&self, lnk: &FileLink, dst: &Path, fname: &str, said: &mut bool) -> bool {
+        if local_path(&lnk.url).is_some() {
+            return false;
+        }
+        let sz = match self.remote_size(lnk) {
+            Some(s) => s,
+            None => return false,
+        };
+        if sz < PART_MIN {
+            return false;
+        }
+        let nw = (sz.div_ceil(PART_CHUNK) as usize).min(self.cfg.jobs);
+        if nw < 2 {
+            return false;
+        }
+        if !self.cfg.quiet {
+            eprintln!("  Downloading {fname} ({})", human(sz));
+        }
+        *said = true;
+        let step = sz.div_ceil(nw as u64);
+        let tmp = dst.with_file_name(format!(".{fname}.part"));
+        let pt = |i: usize| dst.with_file_name(format!(".{fname}.part{i}"));
+        if self.get_parts(lnk, nw, step, sz, &pt).is_err() {
+            for i in 0..nw {
+                let _ = fs::remove_file(pt(i));
+            }
+            return false;
+        }
+        // 按序流式拼接，不进内存
+        let cat = || -> std::io::Result<()> {
+            let mut out = fs::File::create(&tmp)?;
+            for i in 0..nw {
+                let p = pt(i);
+                let mut f = fs::File::open(&p)?;
+                std::io::copy(&mut f, &mut out)?;
+                drop(f);
+                let _ = fs::remove_file(&p);
+            }
+            Ok(())
+        };
+        if cat().is_err() {
+            let _ = fs::remove_file(&tmp);
+            for i in 0..nw {
+                let _ = fs::remove_file(pt(i));
+            }
+            return false;
+        }
+        true
+    }
+
+    /// 并发抢下标取各段；任一段失败返回 Err
+    fn get_parts<F>(
+        &self,
+        lnk: &FileLink,
+        nw: usize,
+        step: u64,
+        sz: u64,
+        pt: &F,
+    ) -> std::result::Result<(), String>
+    where
+        F: Fn(usize) -> PathBuf + Sync,
+    {
+        let next = AtomicUsize::new(0);
+        let done: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..nw {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= nw {
+                        break;
+                    }
+                    let a = i as u64 * step;
+                    let b = (a + step - 1).min(sz - 1);
+                    if let Err(e) = self.get_part(lnk, a, b, &pt(i)) {
+                        let mut g = done.lock().unwrap_or_else(|p| p.into_inner());
+                        g.push(e);
+                    }
+                });
+            }
+        });
+        let bad = done.into_inner().unwrap_or_else(|p| p.into_inner());
+        match bad.into_iter().next() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// 取一段写到 p：要求 206 且字节数吻合
+    fn get_part(
+        &self,
+        lnk: &FileLink,
+        a: u64,
+        b: u64,
+        p: &Path,
+    ) -> std::result::Result<(), String> {
+        let req = self
+            .agent
+            .get(&lnk.url)
+            .set("Range", &format!("bytes={a}-{b}"));
+        let r = match req.call() {
+            Ok(r) => r,
+            Err(ureq::Error::Status(c, _)) => return Err(format!("status {c}")),
+            Err(ureq::Error::Transport(t)) => return Err(t.to_string()),
+        };
+        if r.status() != 206 {
+            return Err(format!("status {}", r.status()));
+        }
+        let mut f = fs::File::create(p).map_err(|e| e.to_string())?;
+        let n = std::io::copy(&mut r.into_reader(), &mut f).map_err(|e| e.to_string())?;
+        if n != b - a + 1 {
+            return Err(format!("short read {n}"));
+        }
+        Ok(())
+    }
+
+    /// 探远端大小与 Range 支持：206 读 Content-Range，200 需 Accept-Ranges: bytes
+    fn remote_size(&self, lnk: &FileLink) -> Option<u64> {
+        if let Some(s) = lnk.size {
+            if s < PART_MIN {
+                return None;
+            }
+        }
+        let r = match self.agent.get(&lnk.url).set("Range", "bytes=0-0").call() {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        let status = r.status();
+        let ar = r.header("Accept-Ranges").unwrap_or("").to_ascii_lowercase();
+        let cl = r
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok());
+        let cr = r.header("Content-Range").unwrap_or("").to_string();
+        drop(r);
+        if status == 206 {
+            return cr
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+        }
+        if status == 200 && ar.contains("bytes") {
+            return cl;
+        }
+        None
     }
 
     /// 下载到字节（用于元数据探测），带缓存
@@ -382,7 +630,7 @@ impl IndexClient {
     }
 
     /// 下载一个文件（本地 file:// 直接读盘）
-    fn dl_once(&self, lnk: &FileLink, fname: &str) -> Result<Vec<u8>> {
+    fn dl_once(&self, lnk: &FileLink, fname: &str, said: bool) -> Result<Vec<u8>> {
         if let Some(p) = local_path(&lnk.url) {
             return Ok(fs::read(p)?);
         }
@@ -392,7 +640,7 @@ impl IndexClient {
         let mut last: Option<RipError> = None;
         for att in 0..n {
             match self.try_once(&lnk.url, None, |st, _, cl| {
-                if !quiet && (200..300).contains(&st) {
+                if !quiet && !said && (200..300).contains(&st) {
                     match cl.or(hint) {
                         Some(sz) => eprintln!("  Downloading {fname} ({})", human(sz)),
                         None => eprintln!("  Downloading {fname}"),
@@ -698,6 +946,13 @@ fn push_uniq(out: &mut Vec<FileLink>, seen: &mut Vec<String>, ls: Vec<FileLink>)
         seen.push(l.url.clone());
         out.push(l);
     }
+}
+
+/// 错误信息压成一行短原因
+fn brief(s: &str) -> String {
+    let s = s.trim();
+    let s = s.strip_prefix("ERROR: ").unwrap_or(s);
+    s.split('\n').next().unwrap_or(s).trim().to_string()
 }
 
 /// 去掉 fragment 后的文件名
@@ -1441,6 +1696,104 @@ mod tests {
         fs::remove_file(&whl).unwrap();
         let p2 = c.download(&ls[0], &t.path().join("out2")).unwrap();
         assert_eq!(fs::read(&p2).unwrap(), b"wheeldata");
+    }
+
+    #[test]
+    fn jobs_default_is_eight() {
+        assert_eq!(IndexConfig::default().jobs, 8);
+    }
+
+    #[test]
+    fn project_files_without_index() {
+        // --no-index 清空 index_url：没有源时不报错，也不打 WARNING
+        let cfg = IndexConfig {
+            index_url: String::new(),
+            no_cache: true,
+            quiet: true,
+            ..Default::default()
+        };
+        let c = IndexClient::new(cfg);
+        assert!(c.project_files("six").unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_files_tolerates_broken_index() {
+        let t = tempfile::tempdir().unwrap();
+        let six = t.path().join("good").join("six");
+        fs::create_dir_all(&six).unwrap();
+        fs::write(six.join("six-1.16.0-py2.py3-none-any.whl"), b"wheeldata").unwrap();
+        let gurl = url::Url::from_file_path(t.path().join("good"))
+            .unwrap()
+            .to_string();
+        // 坏源：本地回环未监听端口，连接立刻失败
+        let burl = "http://127.0.0.1:1/simple".to_string();
+        let c = IndexClient::new(IndexConfig {
+            index_url: burl.clone(),
+            extra_index_urls: vec![gurl],
+            timeout: 2,
+            retries: 1,
+            no_cache: true,
+            quiet: true,
+            ..Default::default()
+        });
+        let ls = c.project_files("six").unwrap();
+        assert_eq!(ls.len(), 1);
+        // 故障转移后仍能从存活源下载同一个 wheel
+        let p = c.download(&ls[0], &t.path().join("out")).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"wheeldata");
+        // 全部源都坏才返回 Err
+        let c2 = IndexClient::new(IndexConfig {
+            index_url: burl.clone(),
+            extra_index_urls: vec![burl],
+            timeout: 2,
+            retries: 1,
+            no_cache: true,
+            quiet: true,
+            ..Default::default()
+        });
+        let e = c2.project_files("six").unwrap_err();
+        assert!(e.to_string().contains("all indexes failed"), "{e}");
+        assert!(e.to_string().contains("127.0.0.1:1"), "{e}");
+    }
+
+    #[test]
+    fn download_many_parallel_and_serial() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        let mut ls: Vec<FileLink> = Vec::new();
+        for i in 0..3 {
+            let n = format!("pkg{i}-1.0-py3-none-any.whl");
+            let p = src.join(&n);
+            fs::write(&p, format!("data{i}")).unwrap();
+            ls.push(FileLink {
+                filename: n,
+                url: url::Url::from_file_path(&p).unwrap().to_string(),
+                ..Default::default()
+            });
+        }
+        let dst = t.path().join("out");
+        let c = IndexClient::new(IndexConfig {
+            no_cache: true,
+            quiet: true,
+            jobs: 8,
+            ..Default::default()
+        });
+        let r = c.download_many(&ls, &dst);
+        assert_eq!(r.len(), 3);
+        for (i, x) in r.iter().enumerate() {
+            let p = x.as_ref().unwrap();
+            assert_eq!(fs::read(p).unwrap(), format!("data{i}").into_bytes());
+        }
+        let c1 = IndexClient::new(IndexConfig {
+            no_cache: true,
+            quiet: true,
+            jobs: 1,
+            ..Default::default()
+        });
+        let r1 = c1.download_many(&ls, &dst);
+        assert_eq!(r1.len(), 3);
+        assert!(r1.iter().all(|x| x.is_ok()));
     }
 
     #[test]
