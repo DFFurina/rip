@@ -63,7 +63,8 @@ jobs:
 
   wheel:
     name: build & publish wheel
-    runs-on: ubuntu-latest
+    # build_wheel.py 打的是 py3-none-win_amd64 且需要 rip.exe，只能在 Windows 上跑
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -93,6 +94,8 @@ jobs:
         with:
           password: ${{ secrets.PYPI_API_TOKEN }}
           packages-dir: dist/
+          # 同一个版本重复触发 tag 时不要因为"文件已存在"整体失败
+          skip-existing: true
 
   release:
     name: attach to GitHub Release

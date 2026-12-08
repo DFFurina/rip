@@ -265,7 +265,30 @@ pub fn probe(exe: &str) -> Result<InterpInfo> {
     })
 }
 
-/// 挑解释器：给了 preferred 就直接用，否则按环境变量/venv/PATH 顺序试
+/// 从 rip 自身所在位置推断目标解释器：<env>/Scripts/rip.exe -> <env>/Scripts/python.exe
+/// pip.exe 是靠 shebang 指向自己所在环境的 python，独立二进制只能这样反推
+pub fn python_from_self() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.to_path_buf();
+    python_in_env_dir(&dir)
+}
+
+/// dir 是 Scripts/bin 且里面有 python 可执行文件时返回它
+pub fn python_in_env_dir(dir: &std::path::Path) -> Option<String> {
+    let dname = dir.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if dname != "scripts" && dname != "bin" {
+        return None;
+    }
+    for c in ["python.exe", "python3.exe", "python", "python3"] {
+        let p = dir.join(c);
+        if p.is_file() {
+            return Some(p.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// 挑解释器：给了 preferred 就直接用，否则按环境变量/自身环境/venv/PATH 顺序试
 pub fn find_python(preferred: Option<&str>) -> Result<String> {
     if let Some(p) = preferred {
         let p = p.trim();
@@ -281,6 +304,10 @@ pub fn find_python(preferred: Option<&str>) -> Result<String> {
         if !v.trim().is_empty() {
             cands.push(v);
         }
+    }
+    // 自身所在环境优先于 VIRTUAL_ENV：pip 的 console script 也是这么定的
+    if let Some(p) = python_from_self() {
+        cands.push(p);
     }
     if let Ok(ve) = std::env::var("VIRTUAL_ENV") {
         let b = PathBuf::from(ve);
@@ -371,5 +398,19 @@ mod tests {
     fn missing_exe() {
         assert!(probe("no-such-python-xyz").is_err());
         assert!(find_python(Some("")).is_err());
+    }
+
+    #[test]
+    fn env_dir_python_detect() {
+        let d = tempfile::tempdir().unwrap();
+        let sc = d.path().join("Scripts");
+        std::fs::create_dir_all(&sc).unwrap();
+        assert!(python_in_env_dir(&sc).is_none());
+        std::fs::write(sc.join("python.exe"), b"x").unwrap();
+        assert!(python_in_env_dir(&sc).is_some());
+        let other = d.path().join("nope");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("python.exe"), b"x").unwrap();
+        assert!(python_in_env_dir(&other).is_none());
     }
 }

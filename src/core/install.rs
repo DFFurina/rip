@@ -160,6 +160,14 @@ pub fn installed_paths(info: &InterpInfo, target: Option<&Path>, user: bool) -> 
     if sc.platlib != sc.purelib {
         v.push(sc.platlib);
     }
+    // venv 里 user site 不可见（与 pip 一致）；其它情况要能查到 --user 装的包
+    if !user && !info.in_venv {
+        if let Ok(us) = user_scheme(info) {
+            if us.purelib != v[0] {
+                v.push(us.purelib);
+            }
+        }
+    }
     Ok(v)
 }
 

@@ -798,6 +798,12 @@ fn build_plans(
 
 fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
     let e = boot(c, &a.idx)?;
+    // venv 里 user site 不可见，pip 无条件在这里报错（早于"已满足"判定）
+    if a.user && e.info.in_venv {
+        return Err(fail(
+            "Can not perform a '--user' install. User site-packages are not visible in this virtualenv.",
+        ));
+    }
     let tgt = a.target.clone();
     let prefix = a
         .prefix

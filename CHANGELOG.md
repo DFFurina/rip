@@ -2,6 +2,25 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.1.2] - 2026-12-08
+
+### Fixed
+
+- `--user` 真正落盘到用户级 site-packages；list/show/uninstall 同时搜索 user site；venv 内拒绝 `--user`，报与 pip 完全相同的错误与退出码。
+- `rip` 装在 venv 内时自动锁定该环境（按自身所在的 `Scripts`/`bin` 推断解释器），不再误装到系统解释器。
+
+## [0.1.1] - 2026-12-08
+
+### Added
+
+- 自身环境解释器探测 `python_from_self`，优先级 `RIP_PYTHON` > 自身环境 > `VIRTUAL_ENV` > `PYTHON` > PATH。
+
+### Fixed
+
+- sdist 构建链可用：隔离构建环境带 pip 并先安装 `[build-system] requires`；PEP 517 后端按 `模块:对象` 取钩子，setuptools `__legacy__` 实例同样可用。
+- `pyproject.toml` 的 `requires` 数组按引号切分，`setuptools>=68,<84.3` 这类含逗号的约束不再被拆坏。
+- `install` 的本地目录判定对齐 pip：裸包名即使撞上同名目录也按包名解析。
+- RECORD 对齐 pip：记录字节码编译产物 `.pyc`，自身只出现一次且 hash/size 留空。
 ## [0.1.0] - 2026-12-08
 
 ### Added
@@ -27,3 +46,5 @@
 - VCS 依赖（`git+https://...`）与源码构建（PEP 517 build backend、`--no-build-isolation`）未实现，遇到此类需求直接报错。
 
 [0.1.0]: https://github.com/DFFurina/rip/releases/tag/v0.1.0
+[0.1.1]: https://github.com/DFFurina/rip/releases/tag/v0.1.1
+[0.1.2]: https://github.com/DFFurina/rip/releases/tag/v0.1.2

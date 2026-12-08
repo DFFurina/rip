@@ -23,16 +23,16 @@
 | `pip check` | Verify installed packages have compatible dependencies. | `rip check` | ⚠️ | 校验已安装包的依赖版本冲突；不校验缺失的构建依赖 |
 | `pip inspect` | Inspect the python environment. | `rip inspect` | ⚠️ | `--json` 输出环境报告；字段面为 pip inspect 报告的子集 |
 | `pip download` | Download packages. | `rip download` | ✅ | `-d/--dest`、`--no-deps`、`--only-binary` |
-| `pip wheel` | Build wheels from your requirements. | `rip wheel` | ⚠️ | 只从已获取的 wheel/sdist 归档产出 wheel，不调用 PEP 517 后端构建 |
+| `pip wheel` | Build wheels from your requirements. | `rip wheel` | ✅ | 走 PEP 517 构建 sdist（隔离 venv + 后端钩子），并把 wheel 归档产出到 `-w/--wheel-dir` |
 | `pip hash` | Compute hashes of package archives. | `rip hash` | ✅ | `-a/--algorithm`，默认 `sha256`，输出格式与 pip 相同 |
 | `pip index versions` | Inspect information available from package indexes. | `rip index versions` | ✅ | `--json`、`--pre`、`--index-url`、`--extra-index-url` |
 | `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`；缓存目录结构为 rip 自有布局 |
 | `pip config` | Manage local and global configuration. | `rip config` | ⚠️ | `list`/`get`/`set`/`unset`/`debug` ✅，`edit`（外部编辑器）❌ |
 | `pip debug` | Show information useful for debugging. | `rip debug` | ⚠️ | `--verbose` 输出平台/解释器/兼容标签；标签计算为简化版 |
-| `pip completion` | A helper command used for command completion. | `rip completion` | ⚠️ | `--bash`/`--zsh`/`--fish` 已实现，`--powershell` 未实现 |
+| `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 18 个子命令 |
 | `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
 | `pip search` | Search PyPI for packages. | `rip search` | ➖ | PyPI 已停用 XML-RPC search，pip 自身调用即报错；rip 只对仍提供该接口的第三方索引可用 |
-| `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ❌ | 未实现；pip 侧仍是 experimental - Lock packages and their dependencies |
+| `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ✅ | 生成 `pylock.toml`：`lock-version`/`created-by`/`[[packages]]`/`[[packages.wheels]]` + hashes；pip 侧仍是 experimental |
 
 pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`help` 不在早期 pip 文档的命令清单里，容易被漏掉。
 
@@ -66,7 +66,7 @@ pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`he
 | `-r, --requirement <file>` | ✅ | ✅ | 支持多次传入；`pylock.toml`（实验性）不支持 |
 | `-e, --editable <path/url>` | ✅ | ⚠️ | 本地项目路径支持；VCS URL 报错 |
 | `-t, --target <dir>` | ✅ | ✅ | 默认不覆盖已有文件，配 `--upgrade` 覆盖 |
-| `--user` | ✅ | ⚠️ | 解析但不落盘到 user site，安装目标为当前解释器 site-packages |
+| `--user` | ✅ | ✅ | 安装到用户级 site-packages（Windows `%APPDATA%\Python\Python3xx\site-packages`）；此时 list/show/uninstall 也会搜索 user site；venv 内报与 pip 完全相同的错误 |
 | `-U, --upgrade` | ✅ | ✅ | `--upgrade-strategy` 默认 `only-if-needed` |
 | `--pre` | ✅ | ✅ | 包含预发布与开发版 |
 | `-i, --index-url <url>` | ✅ | ✅ | 默认 `https://pypi.org/simple` |
@@ -75,13 +75,13 @@ pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`he
 | `--no-deps` | ✅ | ✅ | 不安装依赖 |
 | `--no-index` | ✅ | ✅ | 忽略索引，只看 `--find-links` |
 | `--only-binary <format_control>` | ✅ | ✅ | 支持 `:all:`、`:none:`、包名列表 |
-| `--no-binary <format_control>` | ✅ | ⚠️ | 选项被接受；rip 无源码构建能力，命中即报错 |
+| `--no-binary <format_control>` | ✅ | ✅ | 命中时下载 sdist 并走 PEP 517 构建成 wheel 再安装（`:all:`/`:none:` 与包名模式均支持） |
 | `--dry-run` | ✅ | ✅ | 只打印将安装的内容 |
 | `--report <file>` | ✅ | ✅ | JSON 安装报告，`-` 写 stdout（需配 `--quiet`） |
 | `--require-hashes` | ✅ | ✅ | 逐条哈希校验；requirements 中带 `--hash` 时自动开启 |
 | `--force-reinstall` | ✅ | ✅ | 即使已是最新也重装 |
 | `-I, --ignore-installed` | ✅ | ✅ | 忽略已安装包，直接覆盖 |
-| `--no-build-isolation` | ✅ | ❌ | 无 PEP 517 构建流程，选项报错 |
+| `--no-build-isolation` | ✅ | ✅ | 关闭隔离构建环境，直接用当前解释器跑 PEP 517 后端 |
 | `-c, --constraint <file>` | ✅ | ✅ | 版本约束文件 |
 | `--no-compile` | ✅ | ✅ | 不编译 `.pyc` |
 | `--progress-bar <mode>` | ✅ | ⚠️ | 支持 `off`/`on`；`raw` 未实现 |
