@@ -102,9 +102,12 @@ function Get-RipCases {
             -SkipMatch @('(?i)(could not find|connection|timed out|timeout|ssl|proxy|temporary failure|network)'))
 
         # ---- freeze ----
-        (New-Case -Name 'freeze' -Arg @('freeze') `
-            -Expect @('(?m)^pip==\d') `
-            -Reject @('(?i)(traceback|warning)'))
+        # pip 默认 freeze 排除 pip/setuptools/wheel/distribute，只有 --all 才包含；
+        # 装一个 six 才能同时验证"该列的列出来、该排除的排除掉"
+        (New-Case -Name 'freeze' -Tags @('net') -Arg @('freeze') `
+            -Setup $setupInstallSix -Teardown $teardownDropSix `
+            -Expect @('(?m)^six==\d') `
+            -Reject @('(?i)(traceback|warning)', '(?m)^pip==\d'))
 
         (New-Case -Name 'freeze_all' -Arg @('freeze', '--all') `
             -Expect @('(?m)^pip==\d'))
@@ -126,7 +129,9 @@ function Get-RipCases {
         # ---- config（PIP_CONFIG_FILE 指向 .e2e 下的临时 ini，不碰用户配置）----
         (New-Case -Name 'config_list' -Arg @('config', '--list'))
 
-        (New-Case -Name 'config_get_index_url' -Arg @('config', '--get', 'global.index-url'))
+        # 与真 pip 一致：键未设置时 exit 1 + "No such key"
+        (New-Case -Name 'config_get_index_url' -Arg @('config', '--get', 'global.index-url') -Exit 'nonzero' `
+            -Expect @('(?i)no such key'))
 
         (New-Case -Name 'config_set_timeout' -Arg @('config', '--set', 'global.timeout', '30'))
 
@@ -135,7 +140,8 @@ function Get-RipCases {
 
         (New-Case -Name 'config_unset_timeout' -Arg @('config', '--unset', 'global.timeout'))
 
-        (New-Case -Name 'config_get_timeout_after_unset' -Arg @('config', '--get', 'global.timeout') `
+        (New-Case -Name 'config_get_timeout_after_unset' -Arg @('config', '--get', 'global.timeout') -Exit 'nonzero' `
+            -Expect @('(?i)no such key') `
             -Reject @('(?m)^30\s*$'))
 
         # ---- cache ----
@@ -264,9 +270,10 @@ function Get-RipCases {
             -Expect @('(?i)successfully uninstalled') `
             -Teardown $teardownDropSix)
 
-        (New-Case -Name 'uninstall_missing' -Arg @('uninstall', '-y', 'xyzzy12345') -Exit 'nonzero' `
+        # 与真 pip 一致：未安装时 exit 0 + WARNING: Skipping ... as it is not installed.
+        (New-Case -Name 'uninstall_missing' -Arg @('uninstall', '-y', 'xyzzy12345') `
             -Setup $dropSixQuiet `
-            -Expect @('(?i)(warning|error)'))
+            -Expect @('(?i)skipping.*not installed'))
 
         # ---- 兼容面 ----
         (New-Case -Name 'py_module_version' -Exe 'py' -Arg @('-m', 'rip_cli', '--version') `

@@ -613,9 +613,9 @@ fn collect_inputs(
     Ok((roots, locs, edit))
 }
 
-/// 本地项目（目录或 sdist）-> wheel
-fn build_local(e: &Env, p: &Path, no_iso: bool) -> Result<PathBuf> {
-    eprintln!("  Building wheel for {} (pyproject.toml)", p.display());
+/// 本地项目（目录或 sdist）-> wheel，name 只用于打印
+fn build_local(e: &Env, p: &Path, no_iso: bool, name: &str) -> Result<PathBuf> {
+    eprintln!("  Building wheel for {name} (pyproject.toml)");
     let opts = BuildOpts {
         no_isolation: no_iso,
         quiet: e.o.quiet,
@@ -637,7 +637,10 @@ fn materialize(e: &Env, lnk: &FileLink, dry: bool, no_iso: bool) -> Result<Optio
     }
     if lnk.is_sdist() {
         let arc = e.client.download(lnk, &e.cache.http_dir())?;
-        return Ok(Some(build_local(e, &arc, no_iso)?));
+        let nm = resolver::sdist_parts(&lnk.filename)
+            .map(|x| x.0)
+            .unwrap_or_else(|| lnk.filename.clone());
+        return Ok(Some(build_local(e, &arc, no_iso, &nm)?));
     }
     if e.cache.has_wheel(&lnk.filename) {
         eprintln!("  Using cached {}", lnk.filename);
@@ -742,7 +745,7 @@ fn build_plans(
                     eprintln!("  Building wheel for {nm} (pyproject.toml)");
                     None
                 } else {
-                    Some(build_local(e, p, no_iso)?)
+                    Some(build_local(e, p, no_iso, &nm)?)
                 };
                 plans.push(Plan {
                     name: metadata::canonicalize_name(&nm),
@@ -762,7 +765,7 @@ fn build_plans(
                     eprintln!("  Building wheel for {disp} (pyproject.toml)");
                     None
                 } else {
-                    Some(build_local(e, p, no_iso)?)
+                    Some(build_local(e, p, no_iso, &disp)?)
                 };
                 let (nm, disp, ver) = match &whl {
                     Some(w) => {
@@ -903,6 +906,7 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
             if let Some(old) = metadata::find_installed(&p.name, &ipaths)? {
                 let same = old.version == p.version;
                 if a.force_reinstall || !same {
+                    note(&e.o, &format!("  Attempting uninstall: {}", old.name));
                     note(
                         &e.o,
                         &format!("Found existing installation: {} {}", old.display_name, old.version),
@@ -1119,8 +1123,11 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
             whls.push(w.clone());
         } else if let Some(lnk) = &rd.link {
             if lnk.is_sdist() {
+                let nm = resolver::sdist_parts(&lnk.filename)
+                    .map(|x| x.0)
+                    .unwrap_or_default();
                 let arc = e.client.download(lnk, &e.cache.http_dir())?;
-                whls.push(build_local(&e, &arc, a.no_build_isolation)?);
+                whls.push(build_local(&e, &arc, a.no_build_isolation, &nm)?);
             } else {
                 if e.cache.has_wheel(&lnk.filename) {
                     eprintln!("  Using cached {}", lnk.filename);
@@ -1132,7 +1139,15 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
     for lo in &locs {
         match lo {
             Local::Wheel(p) => whls.push(p.clone()),
-            Local::Sdist(p) | Local::Dir(p) => whls.push(build_local(&e, p, a.no_build_isolation)?),
+            Local::Sdist(p) => {
+                let f = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let nm = resolver::sdist_parts(&f).map(|x| x.0).unwrap_or(f);
+                whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
+            }
+            Local::Dir(p) => {
+                let nm = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                whls.push(build_local(&e, p, a.no_build_isolation, &nm)?);
+            }
             Local::WheelUrl(lnk) => {
                 if let Some(p) = materialize(&e, lnk, false, a.no_build_isolation)? {
                     whls.push(p);
