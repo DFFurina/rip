@@ -1,0 +1,39 @@
+[package]
+name = "rip"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "A Rust port of pip - install, uninstall, freeze and inspect Python packages"
+license = "MIT"
+repository = "https://github.com/DFFurina/rip"
+readme = "README.md"
+keywords = ["pip", "package-manager", "python", "pypi"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "rip"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+hex = "0.4"
+tempfile = "3"
+regex = "1"
+url = "2"
+dirs = "5"
+csv = "1"
+
+[dev-dependencies]

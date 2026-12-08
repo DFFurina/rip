@@ -1,0 +1,162 @@
+# pip 与 rip 兼容对照
+
+本表以 **pip 26.3 官方文档的命令面**（`pip.pypa.io/en/stable/cli/`）与 pip 源码中的命令注册表为基准，逐条对照 rip 0.1.0 的实现状态。
+
+状态含义：
+
+- ✅ 已实现：行为与 pip 对齐，含默认值与错误语义。
+- ⚠️ 部分：核心路径可用，个别子命令或选项未覆盖。
+- ❌ 未实现：接受调用但直接报错，或完全未接入 CLI。
+- ➖ 不适用：上游 pip 自身已停用或仍属实验性，rip 不提供等价能力。
+
+**复核说明**：rip 侧状态按 0.1.0 目标面标注，最终以 `src/` 实际实现逐条复核为准（复核人：lead）。
+
+## 1. 命令对照
+
+| pip 命令 | pip 说明（官方 help 摘要） | rip 命令 | 状态 | 说明 |
+| --- | --- | --- | --- | --- |
+| `pip install` | Install packages. | `rip install` | ✅ | 索引解析、wheel 安装、依赖安装顺序（被依赖者优先）一致 |
+| `pip uninstall` | Uninstall packages. | `rip uninstall` | ✅ | `-y/--yes`、`-r` 支持；按 `RECORD` 删除 |
+| `pip list` | List installed packages. | `rip list` | ✅ | `columns`/`freeze`/`json` 三种格式，`--outdated`、`--not-required` |
+| `pip show` | Show information about installed packages. | `rip show` | ✅ | `-f/--files`、`--verbose` |
+| `pip freeze` | Output installed packages in requirements format. | `rip freeze` | ✅ | `--all`、`-r/--requirement`、`--exclude-editable` |
+| `pip check` | Verify installed packages have compatible dependencies. | `rip check` | ⚠️ | 校验已安装包的依赖版本冲突；不校验缺失的构建依赖 |
+| `pip inspect` | Inspect the python environment. | `rip inspect` | ⚠️ | `--json` 输出环境报告；字段面为 pip inspect 报告的子集 |
+| `pip download` | Download packages. | `rip download` | ✅ | `-d/--dest`、`--no-deps`、`--only-binary` |
+| `pip wheel` | Build wheels from your requirements. | `rip wheel` | ⚠️ | 只从已获取的 wheel/sdist 归档产出 wheel，不调用 PEP 517 后端构建 |
+| `pip hash` | Compute hashes of package archives. | `rip hash` | ✅ | `-a/--algorithm`，默认 `sha256`，输出格式与 pip 相同 |
+| `pip index versions` | Inspect information available from package indexes. | `rip index versions` | ✅ | `--json`、`--pre`、`--index-url`、`--extra-index-url` |
+| `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`；缓存目录结构为 rip 自有布局 |
+| `pip config` | Manage local and global configuration. | `rip config` | ⚠️ | `list`/`get`/`set`/`unset`/`debug` ✅，`edit`（外部编辑器）❌ |
+| `pip debug` | Show information useful for debugging. | `rip debug` | ⚠️ | `--verbose` 输出平台/解释器/兼容标签；标签计算为简化版 |
+| `pip completion` | A helper command used for command completion. | `rip completion` | ⚠️ | `--bash`/`--zsh`/`--fish` 已实现，`--powershell` 未实现 |
+| `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
+| `pip search` | Search PyPI for packages. | `rip search` | ➖ | PyPI 已停用 XML-RPC search，pip 自身调用即报错；rip 只对仍提供该接口的第三方索引可用 |
+| `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ❌ | 未实现；pip 侧仍是 experimental - Lock packages and their dependencies |
+
+pip 26.3 共注册 18 个命令，其中 `inspect`、`lock`、`completion`、`help` 不在早期 pip 文档的命令清单里，容易被漏掉。
+
+## 2. 全局选项
+
+| 选项 | pip | rip | 说明 |
+| --- | --- | --- | --- |
+| `-h, --help` | ✅ | ✅ | 分组与 pip 一致：Commands / General Options |
+| `-v, --verbose` | ✅ | ✅ | 可叠加 3 次 |
+| `-q, --quiet` | ✅ | ✅ | 可叠加 3 次，对应 WARNING/ERROR/CRITICAL |
+| `--version` | ✅ | ✅ | pip 官方 General Options 未单列该选项（由 optparse 提供），rip 显式实现 |
+| `--proxy <proxy>` | ✅ | ⚠️ | 支持 `scheme://[user:passwd@]host:port`；`HTTPS_PROXY` 不回退读取 |
+| `--timeout <sec>` | ✅ | ✅ | 默认 15 秒 |
+| `--retries <retries>` | ✅ | ✅ | 默认 5 次 |
+| `--no-cache-dir` | ✅ | ✅ | 关闭 HTTP 与 wheel 缓存 |
+| `--cache-dir <dir>` | ✅ | ✅ | 缓存目录 |
+| `--isolated` | ✅ | ✅ | 忽略环境变量与用户配置 |
+| `--require-virtualenv` | ✅ | ✅ | 非虚拟环境直接报错退出 |
+| `--debug` | ✅ | ⚠️ | 与 `-v` 叠加输出，不做异常向外抛出 |
+| `--log <path>` | ✅ | ❌ | 未实现追加日志文件 |
+| `--no-input` | ✅ | ❌ | 未实现；rip 不交互提问 |
+| `--trusted-host` | ✅ | ⚠️ | 允许无有效 HTTPS 的主机；不做证书链校验降级 |
+| `--cert` / `--client-cert` | ✅ | ❌ | 未实现自定义 CA 与客户端证书 |
+| `--no-color` | ✅ | ✅ | 关闭彩色输出 |
+| `--disable-pip-version-check` | ✅ | ➖ | rip 不做自身版本检查，无对应开关 |
+
+## 3. install 选项
+
+| 选项 | pip | rip | 说明 |
+| --- | --- | --- | --- |
+| `-r, --requirement <file>` | ✅ | ✅ | 支持多次传入；`pylock.toml`（实验性）不支持 |
+| `-e, --editable <path/url>` | ✅ | ⚠️ | 本地项目路径支持；VCS URL 报错 |
+| `-t, --target <dir>` | ✅ | ✅ | 默认不覆盖已有文件，配 `--upgrade` 覆盖 |
+| `--user` | ✅ | ⚠️ | 解析但不落盘到 user site，安装目标为当前解释器 site-packages |
+| `-U, --upgrade` | ✅ | ✅ | `--upgrade-strategy` 默认 `only-if-needed` |
+| `--pre` | ✅ | ✅ | 包含预发布与开发版 |
+| `-i, --index-url <url>` | ✅ | ✅ | 默认 `https://pypi.org/simple` |
+| `--extra-index-url <url>` | ✅ | ✅ | 附加索引，与主索引之间无优先级 |
+| `-f, --find-links <url>` | ✅ | ✅ | 支持 HTML 页面与本地目录 |
+| `--no-deps` | ✅ | ✅ | 不安装依赖 |
+| `--no-index` | ✅ | ✅ | 忽略索引，只看 `--find-links` |
+| `--only-binary <format_control>` | ✅ | ✅ | 支持 `:all:`、`:none:`、包名列表 |
+| `--no-binary <format_control>` | ✅ | ⚠️ | 选项被接受；rip 无源码构建能力，命中即报错 |
+| `--dry-run` | ✅ | ✅ | 只打印将安装的内容 |
+| `--report <file>` | ✅ | ✅ | JSON 安装报告，`-` 写 stdout（需配 `--quiet`） |
+| `--require-hashes` | ✅ | ✅ | 逐条哈希校验；requirements 中带 `--hash` 时自动开启 |
+| `--force-reinstall` | ✅ | ✅ | 即使已是最新也重装 |
+| `-I, --ignore-installed` | ✅ | ✅ | 忽略已安装包，直接覆盖 |
+| `--no-build-isolation` | ✅ | ❌ | 无 PEP 517 构建流程，选项报错 |
+| `-c, --constraint <file>` | ✅ | ✅ | 版本约束文件 |
+| `--no-compile` | ✅ | ✅ | 不编译 `.pyc` |
+| `--progress-bar <mode>` | ✅ | ⚠️ | 支持 `off`/`on`；`raw` 未实现 |
+| `--break-system-packages` | ✅ | ❌ | 未实现 EXTERNALLY-MANAGED 放行 |
+| `-C, --config-settings` | ✅ | ❌ | 无构建后端，选项报错 |
+
+## 4. 其他子命令主要选项
+
+| 子命令 | 选项 | pip | rip | 说明 |
+| --- | --- | --- | --- | --- |
+| `list` | `-o, --outdated`、`-u, --uptodate`、`-e, --editable`、`-l, --local`、`--user`、`--path`、`--format`、`--not-required`、`--exclude-editable`、`--exclude` | ✅ | ✅ | 与 pip 同名同义；`--format freeze` 不与 `--outdated` 并用 |
+| `show` | `-f, --files`、`--verbose` | ✅ | ✅ | |
+| `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable` | ✅ | ✅ | `--exclude-editable` 输出 `-e` 行 |
+| `check` | 无选项 | ✅ | ✅ | |
+| `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary` | ✅ | ⚠️ | `--no-binary` 无源码构建支持 |
+| `wheel` | `-w, --wheel-dir`、`--no-deps`、`--build-option` | ✅ | ⚠️ | `--build-option` 未实现 |
+| `hash` | `-a, --algorithm` | ✅ | ✅ | 默认 `sha256` |
+| `index` | `versions`、`--json`、`--pre`、`--platform`、`--python-version` | ✅ | ⚠️ | 只实现 `versions`；`--platform`/`--python-version` 为简化匹配 |
+| `cache` | `dir`、`info`、`list`、`purge`、`remove` | ✅ | ⚠️ | 缓存布局与 pip 不通用，不能互相清理 |
+| `config` | `list`、`get`、`set`、`unset`、`debug`、`edit`、`--global`、`--user`、`--site`、`--editor` | ✅ | ⚠️ | `edit` 未实现；`--global`/`--user`/`--site` 语义同 pip |
+| `debug` | `--verbose` | ✅ | ⚠️ | 兼容标签列表为简化计算 |
+| `uninstall` | `-y, --yes`、`-r, --requirement` | ✅ | ✅ | |
+| `completion` | `--bash`、`--zsh`、`--fish`、`--powershell` | ✅ | ⚠️ | 前三者已实现 |
+
+### pip config 文件选项语义（核查结论）
+
+pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用域开关加一个编辑器开关：
+
+- `--global`：只操作系统级配置文件（Windows 为 `%PROGRAMDATA%\pip\pip.ini`，Unix 为 `/etc/pip.conf` 一类系统路径）。
+- `--user`：只操作用户级配置文件（`%APPDATA%\pip\pip.ini` 或 `~/.config/pip/pip.conf`）。
+- `--site`：只操作当前环境（虚拟环境）配置文件。
+- `--editor`：`pip config edit` 使用的编辑器，未给时读 `VISUAL`/`EDITOR`。
+- 三个开关都不给时：存在激活的虚拟环境配置文件就用它，否则默认写入用户级配置文件。
+
+键名用 `command.option` 点分形式，`global.` 前缀作用于所有命令（如 `global.index-url`）。
+
+## 5. 环境变量对照
+
+| pip 环境变量 | 语义 | rip 环境变量 | 状态 |
+| --- | --- | --- | --- |
+| `PIP_INDEX_URL` | 主索引地址，默认 `https://pypi.org/simple` | `RIP_INDEX_URL` | ✅ |
+| `PIP_EXTRA_INDEX_URL` | 附加索引，空格分隔多个 | `RIP_EXTRA_INDEX_URL` | ✅ |
+| `PIP_NO_CACHE_DIR` | 关闭缓存 | `RIP_NO_CACHE_DIR` | ✅ |
+| `PIP_DEFAULT_TIMEOUT` | socket 超时秒数（`PIP_TIMEOUT` 的别名） | `RIP_DEFAULT_TIMEOUT` | ✅ |
+| `PIP_REQUIRE_VIRTUALENV` | 只在虚拟环境内运行（`PIP_REQUIRE_VENV` 的别名） | `RIP_REQUIRE_VIRTUALENV` | ✅ |
+| `PIP_TARGET` | `--target` 的安装目录 | `RIP_TARGET` | ✅ |
+| `PIP_CONFIG_FILE` | 指定配置文件路径（`os.devnull` 可禁用配置） | `RIP_CONFIG_FILE` | ✅ |
+
+其余同名映射按同一规则提供：`RIP_PROXY`、`RIP_TIMEOUT`、`RIP_RETRIES`、`RIP_CACHE_DIR`、`RIP_ISOLATED`、`RIP_PRE`、`RIP_NO_DEPS`、`RIP_NO_INDEX`、`RIP_FIND_LINKS`、`RIP_ONLY_BINARY`、`RIP_NO_BINARY`、`RIP_TRUSTED_HOST`、`RIP_VERBOSE`、`RIP_QUIET`、`RIP_NO_COLOR`、`RIP_UPGRADE`、`RIP_FORCE_REINSTALL`、`RIP_IGNORE_INSTALLED`、`RIP_REQUIRE_HASHES`、`RIP_DRY_RUN`、`RIP_REPORT`、`RIP_USER`。
+
+**优先级**（与 pip 相同）：命令行参数 > 环境变量 > 配置文件 > 内置默认值。
+
+## 6. 核查记录与来源
+
+核查到的关键事实：
+
+1. pip 26.3 的命令面共 18 个：`install`、`lock`、`download`、`uninstall`、`freeze`、`inspect`、`list`、`show`、`check`、`config`、`search`、`cache`、`index`、`wheel`、`hash`、`completion`、`debug`、`help`（顺序即 `pip --help` 的显示顺序）。
+2. `pip --help` 的全局选项不含 `--version` 的文档条目，`--version` 由解析器的标准选项提供，实际可执行；文档单列的是 `--isolated`、`--require-virtualenv`、`--python`、`--proxy`、`--retries`、`--timeout`、`--cache-dir`、`--no-cache-dir` 等。
+3. `pip config` 只有 `--global`/`--user`/`--site`/`--editor`，**不存在 `--file`**；无开关时优先虚拟环境配置文件，否则写用户级文件。
+4. `pip search` 已失效：PyPI 不再支持 `pip search` 与 XML-RPC search，官方文档直接标注 “PyPI no longer supports pip search”，实际调用报错；该命令只对仍提供 XML-RPC search 的第三方索引有意义。
+5. `pip` 默认索引为 `https://pypi.org/simple`（PEP 503 simple API）；`--extra-index-url` 是**附加**索引，与主索引、`--find-links` 之间**无优先级**，所有位置一起检索后取版本号最优的候选，官方文档同时给出依赖混淆（dependency confusion）风险警告。
+6. `pip lock` 仍是实验性命令（PEP 751），`pip completion` 支持 `--bash`/`--zsh`/`--fish`/`--powershell` 四种 shell。
+7. `pip install -t/--target` 默认不覆盖目标目录中已存在的文件/目录，需要 `--upgrade` 才会替换。
+
+来源：
+
+- pip 命令索引（完整命令列表）：<https://pip.pypa.io/en/stable/cli/>
+- pip 全局选项与 `--exists-action` 说明：<https://pip.pypa.io/en/stable/cli/pip/>
+- pip 命令注册表源码（命令名、摘要与顺序）：<https://github.com/pypa/pip/blob/main/src/pip/_internal/commands/__init__.py>
+- `pip install` 选项、索引查找与依赖混淆警告：<https://pip.pypa.io/en/stable/cli/pip_install/>
+- `pip config` 子命令与文件选项语义：<https://pip.pypa.io/en/stable/cli/pip_config/>
+- `pip search` 停用说明：<https://pip.pypa.io/en/stable/cli/pip_search/>
+- Warehouse XML-RPC 已弃用方法：<https://warehouse.pypa.io/api-reference/xml-rpc/#deprecated-methods>
+- `pip list` 选项与 `--format` 语义：<https://pip.pypa.io/en/stable/cli/pip_list/>
+- `pip index versions` 选项：<https://pip.pypa.io/en/stable/cli/pip_index/>
+- `pip completion` 各 shell 选项源码：<https://github.com/pypa/pip/blob/main/src/pip/_internal/commands/completion.py>
+- `pip lock`（PEP 751 实验性）：<https://pip.pypa.io/en/stable/cli/pip_lock/>、<https://github.com/pypa/pip/pull/13213>
+- pip 配置与环境变量规则：<https://pip.pypa.io/en/stable/topics/configuration/>

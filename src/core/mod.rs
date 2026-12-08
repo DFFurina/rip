@@ -1,0 +1,12 @@
+// core 模块根
+pub mod config;
+pub mod error;
+pub mod index;
+pub mod install;
+pub mod metadata;
+pub mod pep425;
+pub mod pep440;
+pub mod pep508;
+pub mod pyenv;
+pub mod resolver;
+pub mod sdist;

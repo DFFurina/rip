@@ -1,0 +1,39 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+# Cargo.lock 保留并提交：rip 是二进制 crate，锁文件用于复现构建
+
+# Python（打包脚本与 PyPI wheel）
+__pycache__/
+*.py[cod]
+*.egg
+*.egg-info/
+.eggs/
+venv/
+.venv/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 测试产物
+.e2e/
+tests/e2e/report.md
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+tests/e2e/report.json
+dist/
+.e2e/

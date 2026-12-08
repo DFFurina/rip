@@ -1,0 +1,30 @@
+{
+    "time":  "2026-12-08T12:17:53",
+    "rip":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd",
+    "venv":  "D:\\RustReplant\\rip\\.e2e\\venv",
+    "filter":  "^show_missing$",
+    "skipNet":  false,
+    "summary":  {
+                    "passed":  0,
+                    "failed":  1,
+                    "skipped":  0,
+                    "selected":  1,
+                    "total":  41
+                },
+    "cases":  [
+                  {
+                      "tail":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "cmd":  "D:\\RustReplant\\rip\\.e2e\\stub\\rip.cmd show xyzzy12345",
+                      "tags":  [
+
+                               ],
+                      "reason":  "exit , expect nonzero",
+                      "output":  "Usage: rip [OPTIONS] COMMAND [ARGS]\nCommands:\n  install     Install packages\n  uninstall   Uninstall packages\n  list        List installed packages\n  show        Show package information\n  freeze      Output installed packages\nOptions: --target --no-deps\n\n",
+                      "name":  "show_missing",
+                      "ms":  203,
+                      "expect":  "exit=nonzero expect=(?i)(warning|error) reject=",
+                      "status":  "FAIL",
+                      "rc":  null
+                  }
+              ]
+}
