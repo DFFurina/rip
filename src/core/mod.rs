@@ -11,4 +11,5 @@ pub mod pep508;
 pub mod pyenv;
 pub mod resolver;
 pub mod sdist;
+pub mod tls;
 pub mod vcs;

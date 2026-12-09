@@ -14,7 +14,7 @@ Current version: **0.2.0**; release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
-- **pip-compatible CLI**: `rip <command> [options]`, with commands and flags grouped exactly like pip's `--help` output.
+- **pip-compatible CLI**: `rip <command> [options]`, with commands and flags grouped exactly like pip's `--help` output. The option surface is aligned with pip one for one: every option `pip install` accepts (66 of them) is accepted, and the other subcommands follow the same option names and semantics.
 - **PEP 440 engine**: `Version` / `Specifier` / `SpecifierSet` with epochs, pre/post/dev releases, local version labels, `~=`, `==1.4.*` and `===`.
 - **PEP 503 index client**: works against the simple repository API with `--index-url`, `--extra-index-url`, `--find-links` and `--no-index`.
 - **Wheel installer**: zip/deflate extraction, `*.dist-info/RECORD` bookkeeping, uninstall driven by RECORD.
@@ -201,9 +201,8 @@ Per-option status for the full command surface, the global options, the `install
 - Editable VCS installs keep their clone in `<cache>/src/<name>` (Windows: `%LOCALAPPDATA%\rip\src\<name>`) instead of pip's `<venv>/src/<name>`; `freeze` reads the git remote of that clone to print the `-e git+...` line.
 - `download` is a no-op for local directories and `git+` inputs.
 - `--user`, `--root` and `--prefix` are parsed, but the install target is the active interpreter's site-packages or the directory given by `-t/--target`.
-- No keyring integration, no truststore backend, no self version check.
+- No keyring integration, no self version check. `--cert` and `--client-cert` are handed to the TLS backend (an extra PEM CA bundle and a client certificate chain); `--trusted-host` skips the certificate chain check for the named hosts. A path that cannot be read only prints `WARNING: ignoring TLS options: ...` and falls back to the default trust configuration.
 - Parallel downloads only pay off when the link or the server allows it: on a ~1.7 MB/s connection `numpy` (12.6 MB) took the same wall time in parallel and single-thread mode (7.2s vs 7.2s); chunked transfers help under high latency or per-connection throttling. Parallelising several packages does help: `requests` with 5 packages finished in 3.4s.
-- `pip config edit` (external editor) is not implemented; `list`, `get`, `set`, `unset` and `debug` are.
 
 ## Development
 

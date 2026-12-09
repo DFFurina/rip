@@ -1,6 +1,6 @@
 # pip 与 rip 兼容对照
 
-本表以 **pip 26.3 官方文档的命令面**（`pip.pypa.io/en/stable/cli/`）与 pip 源码中的命令注册表为基准，逐条对照 rip 0.2.0 的实现状态。
+本表以 **pip 26.3 官方文档的命令面**（`pip.pypa.io/en/stable/cli/`）与 pip 源码中的命令注册表为基准，逐条对照 rip 0.4.0 的实现状态。
 
 状态含义：
 
@@ -10,7 +10,7 @@
 - ➖ 不适用：上游 pip 自身已停用或仍属实验性，rip 不提供等价能力。
 - ➕ rip 扩展：pip 没有对应命令或选项，rip 独有。
 
-**复核说明**：rip 侧状态按 0.2.0 目标面标注，0.2.0 已按 `src/` 实际实现逐条复核（复核人：lead）。
+**复核说明**：rip 侧状态按 0.4.0 目标面标注，0.4.0 已按 `src/` 实际实现逐条复核；`install` 的 66 个选项全部接受，其余子命令按 pip 同名选项逐条对齐（见第 4 节）。
 
 ## 1. 命令对照
 
@@ -27,8 +27,8 @@
 | `pip wheel` | Build wheels from your requirements. | `rip wheel` | ✅ | 走 PEP 517 构建 sdist（隔离 venv + 后端钩子），并把 wheel 归档产出到 `-w/--wheel-dir` |
 | `pip hash` | Compute hashes of package archives. | `rip hash` | ✅ | `-a/--algorithm`，默认 `sha256`，输出格式与 pip 相同 |
 | `pip index versions` | Inspect information available from package indexes. | `rip index versions` | ✅ | `--json`、`--pre`、`--index-url`、`--extra-index-url` |
-| `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`；缓存目录结构为 rip 自有布局 |
-| `pip config` | Manage local and global configuration. | `rip config` | ⚠️ | `list`/`get`/`set`/`unset`/`debug` ✅，`edit`（外部编辑器）❌ |
+| `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`，`--format human|abspath`；缓存目录结构为 rip 自有布局 |
+| `pip config` | Manage local and global configuration. | `rip config` | ✅ | `--list`/`--get`/`--set`/`--unset` 与 `--edit`（`--editor` 或 `$VISUAL`/`$EDITOR`）均已实现；`pip config debug` 的字面形式不支持，用 `rip config --list` 代替 |
 | `pip debug` | Show information useful for debugging. | `rip debug` | ⚠️ | `--verbose` 输出平台/解释器/兼容标签；标签计算为简化版 |
 | `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 19 个子命令 |
 | `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
@@ -45,7 +45,7 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `-h, --help` | ✅ | ✅ | 分组与 pip 一致：Commands / General Options |
 | `-v, --verbose` | ✅ | ✅ | 可叠加 3 次 |
 | `-q, --quiet` | ✅ | ✅ | 可叠加 3 次，对应 WARNING/ERROR/CRITICAL |
-| `--version` | ✅ | ✅ | pip 官方 General Options 未单列该选项（由 optparse 提供），rip 显式实现 |
+| `--version` | ✅ | ✅ | `-V, --version` 由 clap 标准选项提供（配 `propagate_version`，子命令位置同样可用），输出 `rip <版本>` 并退出 0 |
 | `--proxy <proxy>` | ✅ | ⚠️ | 支持 `scheme://[user:passwd@]host:port`；`HTTPS_PROXY` 不回退读取 |
 | `--timeout <sec>` | ✅ | ✅ | 默认 15 秒 |
 | `--retries <retries>` | ✅ | ✅ | 默认 5 次 |
@@ -56,8 +56,8 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `--debug` | ✅ | ⚠️ | 与 `-v` 叠加输出，不做异常向外抛出 |
 | `--log <path>` | ✅ | ❌ | 未实现追加日志文件 |
 | `--no-input` | ✅ | ❌ | 未实现；rip 不交互提问 |
-| `--trusted-host` | ✅ | ⚠️ | 允许无有效 HTTPS 的主机；不做证书链校验降级 |
-| `--cert` / `--client-cert` | ✅ | ❌ | 未实现自定义 CA 与客户端证书 |
+| `--trusted-host <hostname>` | ✅ | ✅ | 全局选项，19 个子命令全部接受且可重复；允许 http 与自签名/无效 HTTPS 的主机，不做证书链降级；`rip mirror add <name> <url> --trusted-host` 靠它把该源标为可信 |
+| `--cert` / `--client-cert` | ✅ | ✅ | `--cert` 的 PEM CA 包追加进信任根（与系统信任库并用），`--client-cert` 作为客户端证书链交给 TLS 后端；路径读不到时打 `WARNING: ignoring TLS options: …` 后回退默认信任配置，请求照常继续 |
 | `--no-color` | ✅ | ✅ | 关闭彩色输出 |
 | `--disable-pip-version-check` | ✅ | ➖ | rip 不做自身版本检查，无对应开关 |
 | `-j, --jobs <N>` | ➖ | ➕ | 并发下载数，默认 **8**；`RIP_JOBS` 兜底，命令行优先 |
@@ -118,9 +118,15 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `--no-build-isolation` | ✅ | ✅ | 关闭隔离构建环境，直接用当前解释器跑 PEP 517 后端 |
 | `-c, --constraint <file>` | ✅ | ✅ | 版本约束文件 |
 | `--no-compile` | ✅ | ✅ | 不编译 `.pyc` |
-| `--progress-bar <mode>` | ✅ | ⚠️ | 支持 `off`/`on`；`raw` 未实现 |
-| `--break-system-packages` | ✅ | ❌ | 未实现 EXTERNALLY-MANAGED 放行 |
-| `-C, --config-settings` | ✅ | ❌ | 无构建后端，选项报错 |
+| `--progress-bar <mode>` | ✅ | ✅ | 接受 `off`/`on`/`raw`；`raw` 等价 `on`，rip 不画进度条，三种取值都不影响结果 |
+| `--break-system-packages` | ✅ | ✅ | PEP 668：目标环境不是 venv 且存在 `EXTERNALLY-MANAGED` 时默认拒绝安装，给该开关才放行 |
+| `-C, --config-settings <settings>` | ✅ | ✅ | `KEY=VALUE` 可重复，透传给 PEP 517 后端 |
+| `--upgrade-strategy <strategy>` | ✅ | ✅ | `only-if-needed`（默认）/ `eager`；其它取值报 `ERROR: Invalid value for '--upgrade-strategy'` |
+| `--prefer-binary` | ✅ | ✅ | 版本相同时优先 wheel；源码包更新时仍可用 `--upgrade` 选中 |
+| `--src <dir>` | ✅ | ✅ | 可编辑/VCS 的克隆根，默认 `<prefix>/src` |
+| `--root-user-action <action>` | ✅ | ✅ | `warn`（默认）/ `ignore` / `fail` |
+| `--platform` / `--python-version` / `--implementation` / `--abi` | ✅ | ✅ | 给定后按目标解释器与平台重算兼容 tag 表，用于跨平台选择 wheel |
+| 其余 pip 选项 | ✅ | ✅ | `--no-clean`、`--check-build-dependencies`、`--use-pep517` 接受且为 no-op（rip 一律走 PEP 517）；`--global-option`、`--no-use-pep517` 接受并各打一行 WARNING（pip 已废弃） |
 
 ### 3.1 可编辑安装、VCS 依赖与 freeze 行形态（0.3.0）
 
@@ -141,19 +147,19 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 
 | 子命令 | 选项 | pip | rip | 说明 |
 | --- | --- | --- | --- | --- |
-| `list` | `-o, --outdated`、`-u, --uptodate`、`-e, --editable`、`-l, --local`、`--user`、`--path`、`--format`、`--not-required`、`--exclude-editable`、`--exclude` | ✅ | ✅ | 与 pip 同名同义；`--format freeze` 不与 `--outdated` 并用 |
+| `list` | `-o, --outdated`、`-u, --uptodate`、`-e, --editable`、`-l, --local`、`--user`、`--path`、`--format`、`--not-required`、`--exclude-editable`、`--exclude`、`-i, --index-url`、`--extra-index-url`、`-f, --find-links`、`--no-index` | ✅ | ✅ | 与 pip 同名同义；`--exclude` 按 canonical name 排除，对 `columns`/`freeze`/`json` 三种格式都生效；`--outdated` 走同一套索引选项（自定义源/镜像可直接用于查询） |
 | `show` | `-f, --files`、`--verbose` | ✅ | ✅ | |
-| `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable` | ✅ | ✅ | `--exclude-editable` 不输出 `-e` 行；editable 与 VCS 的行形态见 3.1 |
+| `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable`、`--exclude` | ✅ | ✅ | `--exclude` 与 `--skip`（rip 扩展）同义，两个都给时取并集；`--exclude-editable` 不输出 `-e` 行；editable 与 VCS 的行形态见 3.1 |
 | `check` | 无选项 | ✅ | ✅ | |
-| `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary` | ✅ | ⚠️ | `--no-binary` 无源码构建支持 |
-| `wheel` | `-w, --wheel-dir`、`--no-deps`、`--build-option` | ✅ | ⚠️ | `--build-option` 未实现 |
+| `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary`、`--require-hashes`、`--progress-bar` | ✅ | ✅ | `--no-binary` 命中时下载 sdist 并走 PEP 517 构建成 wheel；`--require-hashes` 要求每条需求 `==` 钉版本，否则报 pip 同款错误并退出 1；`--progress-bar` 接受 `off`/`on`/`raw`（`raw` 等价 `on`） |
+| `wheel` | `-w, --wheel-dir`、`--no-deps`、`-c, --constraint`、`-e, --editable`、`--build-option`、`--no-verify`、`--progress-bar`、`--require-hashes`、`-C, --config-settings` | ✅ | ✅ | `-c` 参与解析但不安装；`-e` 走 PEP 660 可编辑构建，产出 `*-0.editable-py3-none-any.whl`；`--build-option`、`--no-verify` 接受并各打一行 WARNING（pip 已废弃，改用 `-C`）；`--progress-bar`/`--require-hashes` 同 `download` |
 | `hash` | `-a, --algorithm` | ✅ | ✅ | 默认 `sha256` |
 | `index` | `versions`、`--json`、`--pre`、`--platform`、`--python-version` | ✅ | ⚠️ | 只实现 `versions`；`--platform`/`--python-version` 为简化匹配 |
-| `cache` | `dir`、`info`、`list`、`purge`、`remove` | ✅ | ⚠️ | 缓存布局与 pip 不通用，不能互相清理 |
-| `config` | `list`、`get`、`set`、`unset`、`debug`、`edit`、`--global`、`--user`、`--site`、`--editor` | ✅ | ⚠️ | `edit` 未实现；`--global`/`--user`/`--site` 语义同 pip |
+| `cache` | `dir`、`info`、`list`、`purge`、`remove`、`--format human|abspath` | ✅ | ⚠️ | `--format abspath` 只输出规范化绝对路径（`dir` 一行；`info` 依次给 HTTP 缓存、wheel 缓存、缓存根）；缓存布局与 pip 不通用，不能互相清理 |
+| `config` | `--list`、`--get`、`--set`、`--unset`、`--edit`、`--editor`、`--global`、`--user`、`--site` | ✅ | ✅ | `--edit` 用 `--editor`（未给则 `$VISUAL`/`$EDITOR`）前台调用编辑器，成功退出后打印 `Writing to <path>`；都没有则报 `ERROR: no editor found; set $VISUAL, $EDITOR or pass --editor` 退出 1；`--global`/`--user`/`--site` 语义同 pip |
 | `debug` | `--verbose` | ✅ | ⚠️ | 兼容标签列表为简化计算 |
 | `uninstall` | `-y, --yes`、`-r, --requirement` | ✅ | ✅ | |
-| `completion` | `--bash`、`--zsh`、`--fish`、`--powershell` | ✅ | ⚠️ | 前三者已实现 |
+| `completion` | `--bash`、`--zsh`、`--fish`、`--powershell` | ✅ | ✅ | 四种 shell 全部实现，脚本列出全部 19 个子命令 |
 
 ### pip config 文件选项语义（核查结论）
 
@@ -222,3 +228,5 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 - 华为云 PyPI 镜像：<https://www.huaweicloud.com/special/pypi-jingxiang.html>
 
 **复核记录（0.2.0）**：rip 0.2.0 已按 `src/` 复核（复核人：lead）。
+
+**复核记录（0.4.0）**：选项面按离线探测器逐子命令核对——以 `pip <cmd> --help` 列出的长选项为基准逐个调用 `rip <cmd> <flag>`，`install`/`download`/`wheel`/`list`/`show`/`freeze`/`cache`/`config`/`check`/`debug`/`hash`/`completion`/`inspect`/`uninstall` 的「不接受」数全部为 0（`install` 66/66，`download` 49/49，`wheel` 49/49，其余 24–40 项各自全通）。语义项另做真机验证：`--trusted-host` 在子命令前后均可给、`list --outdated` 走自定义索引、`--exclude` 按 canonical name 生效、`cache --format abspath` 只给绝对路径、`--editor` 由脚本化编辑器证明被调用、`download --require-hashes` 对未钉版本退出 1、`wheel -e` 产出 `*-0.editable-py3-none-any.whl`、`wheel -c` 约束生效。

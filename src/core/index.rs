@@ -5,13 +5,14 @@
 // ureq 没法按 host 跳过证书校验，这里退化成 scheme 处理，不会因此 panic。
 
 use crate::core::error::{Result, RipError};
+use crate::core::tls::{self, TlsOptions};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// 判断两个路径是否指向同一个文件（含规范化回退）
@@ -91,6 +92,8 @@ pub struct IndexConfig {
     pub proxy: Option<String>,
     /// 下载并发度；<=1 为经典单线程
     pub jobs: usize,
+    /// TLS 信任选项：系统信任库 + --cert/--client-cert/--trusted-host
+    pub tls: TlsOptions,
 }
 
 impl Default for IndexConfig {
@@ -107,6 +110,7 @@ impl Default for IndexConfig {
             user_agent: format!("rip/{}", env!("CARGO_PKG_VERSION")),
             proxy: None,
             jobs: 8,
+            tls: TlsOptions::default(),
         }
     }
 }
@@ -725,6 +729,9 @@ fn build_agent(cfg: &IndexConfig) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(cfg.timeout.max(1)))
         .user_agent(&cfg.user_agent);
+    if let Some(cc) = tls_conf(cfg) {
+        b = b.tls_config(cc);
+    }
     if let Some(p) = cfg
         .proxy
         .as_deref()
@@ -741,6 +748,27 @@ fn build_agent(cfg: &IndexConfig) -> ureq::Agent {
         }
     }
     b.build()
+}
+
+/// 信任配置优先级：显式 TLS 选项 > 系统信任库 > ureq 内置根
+fn tls_conf(cfg: &IndexConfig) -> Option<Arc<rustls::ClientConfig>> {
+    let mut o = cfg.tls.clone();
+    // --trusted-host / 配置里的 trusted_hosts 一并作为跳过证书校验的主机
+    for h in &cfg.trusted_hosts {
+        if !o.trusted_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+            o.trusted_hosts.push(h.clone());
+        }
+    }
+    match tls::client_config(&o) {
+        Ok(Some(cc)) => Some(cc),
+        Ok(None) => tls::default_config(),
+        Err(e) => {
+            if !cfg.quiet {
+                eprintln!("WARNING: ignoring TLS options: {}", brief(&e.to_string()));
+            }
+            tls::default_config()
+        }
+    }
 }
 
 /// PEP 503 规范化：小写 + 连续 -_. 折叠成 -

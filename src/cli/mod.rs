@@ -33,7 +33,7 @@ pub const CMDS: [&str; 19] = [
     version,
     about = "A Rust port of pip: install and manage Python packages",
     disable_help_subcommand = true,
-    disable_version_flag = true
+    propagate_version = true
 )]
 pub struct Cli {
     #[arg(short = 'v', long = "verbose", global = true, action = ArgAction::Count,
@@ -128,13 +128,6 @@ pub struct Cli {
     #[arg(long = "no-color", global = true, help = "Suppress colored output")]
     pub no_color: bool,
     #[arg(
-        short = 'V',
-        long = "version",
-        global = true,
-        help = "Show version and exit"
-    )]
-    pub version: bool,
-    #[arg(
         long = "cache-dir",
         global = true,
         value_name = "DIR",
@@ -155,6 +148,17 @@ pub struct Cli {
         help = "Let unhandled exceptions propagate outside the main subroutine; same as -v"
     )]
     pub debug: bool,
+    // 值可省（mirror add 的 --trusted-host 靠这里判定），省略记为空串
+    #[arg(
+        long = "trusted-host",
+        global = true,
+        value_name = "HOSTNAME",
+        num_args = 0..=1,
+        default_missing_value = "",
+        action = ArgAction::Append,
+        help = "Mark this host or host:port as trusted"
+    )]
+    pub trusted_hosts: Vec<String>,
     #[arg(
         long = "cert",
         global = true,
@@ -341,9 +345,6 @@ pub struct IdxArgs {
         help = "Ignore package index, only use --find-links"
     )]
     pub no_index: bool,
-    #[arg(long = "trusted-host", value_name = "HOSTNAME", action = ArgAction::Append,
-          help = "Mark this host or host:port as trusted")]
-    pub trusted_hosts: Vec<String>,
     #[arg(long = "only-binary", value_name = "FORMAT", action = ArgAction::Append,
           help = "Do not use source packages")]
     pub only_binary: Vec<String>,
@@ -453,6 +454,10 @@ pub struct DownloadArgs {
     pub ignore_installed: bool,
     #[arg(long = "no-build-isolation")]
     pub no_build_isolation: bool,
+    #[arg(long = "require-hashes")]
+    pub require_hashes: bool,
+    #[arg(long = "progress-bar", value_name = "MODE")]
+    pub progress_bar: Option<String>,
     #[command(flatten)]
     pub tgt: TargetArgs,
     #[command(flatten)]
@@ -467,6 +472,10 @@ pub struct WheelArgs {
     pub packages: Vec<String>,
     #[arg(short = 'r', long = "requirement", value_name = "FILE", action = ArgAction::Append)]
     pub requirements: Vec<PathBuf>,
+    #[arg(short = 'c', long = "constraint", value_name = "FILE", action = ArgAction::Append)]
+    pub constraints: Vec<PathBuf>,
+    #[arg(short = 'e', long = "editable", value_name = "PATH", action = ArgAction::Append)]
+    pub editables: Vec<String>,
     #[arg(
         short = 'w',
         long = "wheel-dir",
@@ -480,6 +489,14 @@ pub struct WheelArgs {
     pub pre: bool,
     #[arg(long = "no-build-isolation")]
     pub no_build_isolation: bool,
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+    #[arg(long = "require-hashes")]
+    pub require_hashes: bool,
+    #[arg(long = "progress-bar", value_name = "MODE")]
+    pub progress_bar: Option<String>,
+    #[arg(long = "build-option", value_name = "OPTIONS", action = ArgAction::Append)]
+    pub build_option: Vec<String>,
     #[arg(
         short = 'C',
         long = "config-settings",
@@ -568,8 +585,13 @@ pub struct ListArgs {
         help = "Include editable package from output"
     )]
     pub include_editable: bool,
+    #[arg(long = "exclude", value_name = "PKG", action = ArgAction::Append,
+          help = "Exclude packages from the report")]
+    pub exclude: Vec<String>,
     #[arg(long = "format", value_name = "columns|freeze|json", value_enum)]
     pub format: Option<ListFormat>,
+    #[command(flatten)]
+    pub idx: IdxArgs,
 }
 
 #[derive(Args, Debug)]
@@ -610,6 +632,9 @@ pub struct FreezeArgs {
     pub exclude_editable: bool,
     #[arg(long = "skip", value_name = "PKG", action = ArgAction::Append)]
     pub skip: Vec<String>,
+    #[arg(long = "exclude", value_name = "PKG", action = ArgAction::Append,
+          help = "Exclude packages from the report")]
+    pub exclude: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -636,6 +661,12 @@ pub struct ConfigArgs {
     pub unset: Option<String>,
     #[arg(long = "edit", help = "Edit the configuration file in an editor")]
     pub edit: bool,
+    #[arg(
+        long = "editor",
+        value_name = "CMD",
+        help = "Editor to use for --edit (default: $VISUAL, then $EDITOR)"
+    )]
+    pub editor: Option<String>,
     #[arg(long = "global", help = "Use the system-wide configuration file only")]
     pub global_scope: bool,
     #[arg(long = "user", help = "Use the user configuration file only")]
@@ -661,8 +692,22 @@ pub struct SearchArgs {
     pub index: Option<String>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum CacheFormat {
+    Human,
+    Abspath,
+}
+
 #[derive(Args, Debug)]
 pub struct CacheArgs {
+    #[arg(
+        long = "format",
+        value_name = "human|abspath",
+        value_enum,
+        default_value_t = CacheFormat::Human,
+        help = "Select the output format among: human (default) or abspath"
+    )]
+    pub format: CacheFormat,
     #[command(subcommand)]
     pub cmd: CacheCmd,
 }
@@ -829,8 +874,6 @@ pub struct MirrorAddArgs {
         help = "Lower is preferred (default 10)"
     )]
     pub priority: i32,
-    #[arg(long = "trusted-host", help = "Mark this mirror's host as trusted")]
-    pub trusted_host: bool,
 }
 
 #[derive(Args, Debug)]
@@ -855,10 +898,6 @@ pub struct HelpArgs {
 /// 入口：解析参数并把错误转成退出码
 pub fn run() -> i32 {
     let cli = Cli::parse();
-    if cli.version {
-        println!("rip {}", env!("CARGO_PKG_VERSION"));
-        return 0;
-    }
     match handlers::dispatch(cli) {
         Ok(rc) => rc,
         Err(e) => {

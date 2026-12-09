@@ -1,9 +1,9 @@
 // CLI 子命令实现
 use crate::cli::{
-    CacheArgs, CacheCmd, Cli, Cmd, CommonArgs, CompletionArgs, ConfigArgs, DebugArgs, DownloadArgs,
-    FreezeArgs, HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs, InstallArgs,
-    ListArgs, ListFormat, LockArgs, MirrorArgs, MirrorCmd, SearchArgs, ShowArgs, TargetArgs,
-    UninstallArgs, WheelArgs, CMDS,
+    CacheArgs, CacheCmd, CacheFormat, Cli, Cmd, CommonArgs, CompletionArgs, ConfigArgs, DebugArgs,
+    DownloadArgs, FreezeArgs, HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs,
+    InstallArgs, ListArgs, ListFormat, LockArgs, MirrorArgs, MirrorCmd, SearchArgs, ShowArgs,
+    TargetArgs, UninstallArgs, WheelArgs, CMDS,
 };
 use crate::core::config::{self, Config};
 use crate::core::error::{fail, Result, RipError};
@@ -20,6 +20,7 @@ use crate::core::pep508::{self, MarkerEnv, Requirement};
 use crate::core::pyenv::{self, InterpInfo};
 use crate::core::resolver::{self, ResolveOptions, ResolvedDist, Resolver};
 use crate::core::sdist::{self, cs_pairs, BuildOpts};
+use crate::core::tls::TlsOptions;
 use crate::core::vcs::{self, GitRef};
 use clap::CommandFactory;
 use std::collections::HashMap;
@@ -46,6 +47,9 @@ struct Opts {
     quiet: bool,
     verbose: u8,
     jobs: usize,
+    /// --cert / --client-cert：交给 TLS 后端的 PEM 路径
+    cert: Option<PathBuf>,
+    client_cert: Option<PathBuf>,
     /// --mirror / RIP_MIRROR：强制使用的命名源
     mirror: Option<String>,
     /// 本次实际当主源的命名源（None = 显式 URL 或无主源，不回写）
@@ -317,7 +321,9 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
         .or_else(|| g("global.retries").and_then(|v| v.trim().parse().ok()))
         .unwrap_or(5);
     let find_links = pick(&ix.find_links, "global.find-links");
-    let mut trusted = pick(&ix.trusted_hosts, "global.trusted-host");
+    let mut trusted = pick(&c.trusted_hosts, "global.trusted-host");
+    // --trusted-host 的值可省，空串只是 mirror add 的"标可信"信号
+    trusted.retain(|h| !h.trim().is_empty());
     // trusted_host 的镜像源自动进 trusted-host
     for h in &sel.trusted {
         if !trusted.iter().any(|x| x.eq_ignore_ascii_case(h)) {
@@ -355,6 +361,8 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
         quiet: c.quiet > 0,
         verbose: c.verbose,
         jobs,
+        cert: c.cert.clone(),
+        client_cert: c.client_cert.clone(),
         mirror: forced,
         mirror_main: sel.main,
         cache_dir: c.cache_dir.clone(),
@@ -476,6 +484,12 @@ fn ix_config(o: &Opts) -> IndexConfig {
         user_agent: format!("rip/{VER}"),
         proxy: o.proxy.clone(),
         jobs: o.jobs,
+        // --cert/--client-cert 交给 TLS 后端；trusted_hosts 由 index 层合并
+        tls: TlsOptions {
+            ca_cert: o.cert.clone(),
+            client_cert: o.client_cert.clone(),
+            trusted_hosts: Vec::new(),
+        },
     }
 }
 
@@ -549,18 +563,6 @@ fn note_global(verbose: u8, c: &Cli) {
                 "--keyring-provider {p} is ignored; rip does not use keyring"
             ));
         }
-    }
-    if let Some(p) = &c.cert {
-        warn(&format!(
-            "--cert {} is ignored; rip uses the platform trust store",
-            p.display()
-        ));
-    }
-    if let Some(p) = &c.client_cert {
-        warn(&format!(
-            "--client-cert {} is ignored; rip uses the platform trust store",
-            p.display()
-        ));
     }
     for v in &c.use_feature {
         warn(&format!(
@@ -1136,6 +1138,30 @@ fn upgrade_strategy(s: Option<&str>) -> Result<bool> {
     }
 }
 
+/// --require-hashes 判定：所有需求都要用 == 钉版本，返回不合格的展示名
+fn hash_pin_offenders(roots: &[Requirement]) -> Vec<String> {
+    roots
+        .iter()
+        .filter(|rq| !rq.specifier.to_string().contains("=="))
+        .map(req_head)
+        .collect()
+}
+
+/// --require-hashes：不合格时报 pip 同款错误
+fn check_hash_pins(roots: &[Requirement]) -> Result<()> {
+    let bad = hash_pin_offenders(roots);
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let mut m = String::from(
+        "ERROR: In --require-hashes mode, all requirements must have their versions pinned with ==. These do not:",
+    );
+    for b in bad {
+        m.push_str(&format!("\n    {b}"));
+    }
+    Err(RipError::Msg(m))
+}
+
 /// 本地项目（目录或 sdist）-> wheel，name 只用于打印
 fn build_local(
     e: &Env,
@@ -1565,21 +1591,7 @@ fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
     let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &a.editables)?;
 
     if a.require_hashes {
-        let mut bad: Vec<String> = Vec::new();
-        for rq in &roots {
-            if !rq.specifier.to_string().contains("==") {
-                bad.push(req_head(rq));
-            }
-        }
-        if !bad.is_empty() {
-            let mut m = String::from(
-                "ERROR: In --require-hashes mode, all requirements must have their versions pinned with ==. These do not:",
-            );
-            for b in bad {
-                m.push_str(&format!("\n    {b}"));
-            }
-            return Err(RipError::Msg(m));
-        }
+        check_hash_pins(&roots)?;
     }
 
     // 已满足的 root 先报掉，不进解析
@@ -1832,6 +1844,9 @@ fn download_run(e: &Env, a: &DownloadArgs, t: &TargetSpec) -> Result<i32> {
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
     let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &[])?;
+    if a.require_hashes {
+        check_hash_pins(&roots)?;
+    }
     let opts = ResolveOptions {
         upgrade: a.upgrade,
         pre: a.pre,
@@ -1904,6 +1919,12 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
 /// wheel 主体（boot 之后）
 fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
     note_jobs(&e.o);
+    if a.no_verify {
+        warn("--no-verify is deprecated; rip does not run the legacy wheel verification");
+    }
+    if !a.build_option.is_empty() {
+        warn("--build-option is deprecated; use -C/--config-settings instead");
+    }
     let cs = cs_pairs(&a.config_settings)?;
     if !e.info.in_venv && ext_managed(&e.info, None, None).is_some() {
         warn("this environment is externally managed (PEP 668); building wheels anyway");
@@ -1911,7 +1932,10 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
     std::fs::create_dir_all(&a.wheel_dir)?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
-    let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &[], &[])?;
+    let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &a.editables)?;
+    if a.require_hashes {
+        check_hash_pins(&roots)?;
+    }
     let opts = ResolveOptions {
         pre: a.pre,
         no_deps: a.no_deps,
@@ -2117,6 +2141,23 @@ fn search_paths(a_path: &[PathBuf], info: &InterpInfo, user: bool) -> Result<Vec
     }
 }
 
+/// --exclude 命中判定：按 canonical name 比较
+fn excluded(set: &[String], name: &str) -> bool {
+    set.contains(&metadata::canonicalize_name(name))
+}
+
+/// --exclude：按 canonical name 排除（大小写与 -/_ 差异不算不同包）
+fn drop_excluded(ds: &mut Vec<InstalledDist>, ex: &[String]) {
+    if ex.is_empty() {
+        return;
+    }
+    let set: Vec<String> = ex
+        .iter()
+        .map(|s| metadata::canonicalize_name(s.trim()))
+        .collect();
+    ds.retain(|d| !excluded(&set, &d.name));
+}
+
 fn cmd_freeze(c: &Cli, a: &FreezeArgs) -> Result<i32> {
     let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
@@ -2137,11 +2178,14 @@ fn cmd_freeze(c: &Cli, a: &FreezeArgs) -> Result<i32> {
         }
         ds.retain(|d| keep.contains(&d.name));
     }
+    // --exclude 与 --skip 同义，同时给出取并集
+    let mut skip = a.skip.clone();
+    skip.extend(a.exclude.iter().cloned());
     let fo = FreezeOptions {
         all: a.all,
         exclude_editable: a.exclude_editable,
         local_only: false,
-        skip: a.skip.clone(),
+        skip,
     };
     for l in freeze_lines(&ds, &fo) {
         println!("{l}");
@@ -2194,10 +2238,11 @@ fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
     if fmt == ListFormat::Freeze && (a.outdated || a.uptodate) {
         return Err(fail("--format=freeze is not supported with --outdated"));
     }
-    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
+    let e = boot(c, &a.idx, None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
     let mut ds = metadata::list_installed(&paths)?;
     ds.sort_by(|x, y| x.name.cmp(&y.name));
+    drop_excluded(&mut ds, &a.exclude);
     if a.editable {
         ds.retain(|d| d.editable);
     }
@@ -2432,6 +2477,39 @@ fn site_file() -> Result<PathBuf> {
     })
 }
 
+/// 读 $VISUAL / $EDITOR 一类的编辑器环境变量
+fn env_editor(k: &str) -> Option<String> {
+    std::env::var(k)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 前台启动编辑器：命令串按空白拆成程序与参数，文件名追加在最后
+fn run_editor(ed: &str, file: &Path) -> Result<()> {
+    let mut it = ed.split_whitespace();
+    let prog = match it.next() {
+        Some(p) => p,
+        None => {
+            return Err(fail(
+                "no editor found; set $VISUAL, $EDITOR or pass --editor",
+            ))
+        }
+    };
+    let st = std::process::Command::new(prog)
+        .args(it)
+        .arg(file)
+        .status()
+        .map_err(|e| fail(format!("could not run editor {prog}: {e}")))?;
+    if !st.success() {
+        return Err(fail(format!(
+            "editor {prog} exited with status {}",
+            st.code().unwrap_or(1)
+        )));
+    }
+    Ok(())
+}
+
 fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
     let cfg = Config::load(config_file().as_deref(), c.isolated);
     let site = site_file().ok();
@@ -2455,7 +2533,22 @@ fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
     };
 
     if a.edit {
-        return Err(fail("--edit requires an interactive editor"));
+        let ed = a
+            .editor
+            .clone()
+            .or_else(|| env_editor("VISUAL"))
+            .or_else(|| env_editor("EDITOR"));
+        let Some(ed) = ed else {
+            return Err(fail(
+                "no editor found; set $VISUAL, $EDITOR or pass --editor",
+            ));
+        };
+        if !target.exists() {
+            config::write_file(&target, &[])?;
+        }
+        run_editor(&ed, &target)?;
+        println!("Writing to {}", target.display());
+        return Ok(0);
     }
     if let Some(v) = &a.set {
         if v.len() < 2 {
@@ -2499,24 +2592,50 @@ fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
 
 // ---------------- cache ----------------
 
+/// 规范化绝对路径；Windows 的 \\?\ 前缀去掉
+fn abspath(p: &Path) -> String {
+    let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) => rest.to_string(),
+        None => s,
+    }
+}
+
+/// cache 的路径行：human 用原样路径，abspath 给规范化绝对路径
+fn cache_path_line(fmt: CacheFormat, p: &Path) -> String {
+    match fmt {
+        CacheFormat::Human => p.display().to_string(),
+        CacheFormat::Abspath => abspath(p),
+    }
+}
+
 fn cmd_cache(c: &Cli, a: &CacheArgs) -> Result<i32> {
     let o = opts_of(c, &IdxArgs::default())?;
     let cache = Cache::open_root(o.no_cache, o.cache_dir.as_deref());
+    let ab = a.format == CacheFormat::Abspath;
     match &a.cmd {
         CacheCmd::Dir => {
-            println!("{}", cache.dir().display());
+            println!("{}", cache_path_line(a.format, &cache.dir()));
         }
         CacheCmd::Info => {
             let i = cache.info()?;
+            // abspath：只给路径本身，一行一个
+            if ab {
+                for p in [cache.http_dir(), cache.wheel_dir(), cache.dir()] {
+                    println!("{}", cache_path_line(a.format, &p));
+                }
+                return Ok(0);
+            }
             println!(
                 "Package index page cache location: {}",
-                cache.http_dir().display()
+                cache_path_line(a.format, &cache.http_dir())
             );
             println!("Package index page cache size: {}", human(i.http_size));
             println!("Number of HTTP files: {}", i.http_count);
             println!(
                 "Locally built wheels location: {}",
-                cache.wheel_dir().display()
+                cache_path_line(a.format, &cache.wheel_dir())
             );
             println!("Locally built wheels size: {}", human(i.wheels_size));
             println!("Number of locally built wheels: {}", i.wheels_count);
@@ -3011,6 +3130,23 @@ fn mirror_rows(st: &MirrorStore) -> (Vec<String>, Vec<Vec<String>>) {
     (headers, rows)
 }
 
+/// mirror add 的 --trusted-host：裸给出或列出的 host 与镜像 host 一致时才标可信
+fn mark_trusted(hosts: &[String], url: &str) -> bool {
+    if hosts.is_empty() {
+        return false;
+    }
+    let h = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()));
+    hosts.iter().any(|t| {
+        let t = t.trim();
+        t.is_empty()
+            || h.as_deref()
+                .map(|x| x.eq_ignore_ascii_case(t))
+                .unwrap_or(false)
+    })
+}
+
 /// 最快的源（全失败时 None）
 fn fastest_of(r: &[MirrorSpeed]) -> Option<&MirrorSpeed> {
     r.iter()
@@ -3037,7 +3173,7 @@ fn cmd_mirror(c: &Cli, a: &MirrorArgs) -> Result<i32> {
                 name: x.name.clone(),
                 url: x.url.clone(),
                 priority: x.priority,
-                trusted_host: x.trusted_host,
+                trusted_host: mark_trusted(&c.trusted_hosts, &x.url),
                 ..Default::default()
             };
             st.add(m).map_err(|e| fail(e.to_string()))?;
@@ -3338,5 +3474,129 @@ mod tests {
             powershell: true,
         });
         assert!(p.contains("Register-ArgumentCompleter"));
+    }
+
+    #[test]
+    fn exclude_by_canonical_name() {
+        let set: Vec<String> = ["Foo_Bar", "baz"]
+            .iter()
+            .map(|s| metadata::canonicalize_name(s))
+            .collect();
+        assert!(excluded(&set, "foo-bar"));
+        assert!(excluded(&set, "FOO_BAR"));
+        assert!(excluded(&set, "Baz"));
+        assert!(!excluded(&set, "pip"));
+        assert!(!excluded(&[], "pip"));
+    }
+
+    #[test]
+    fn cache_abspath_rendering() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("wheels");
+        std::fs::create_dir(&p).unwrap();
+        let s = cache_path_line(CacheFormat::Abspath, &p);
+        assert!(s.ends_with("wheels"));
+        assert!(!s.starts_with(r"\\?\"));
+        assert!(Path::new(&s).is_absolute());
+        assert_eq!(
+            cache_path_line(CacheFormat::Human, &p),
+            p.display().to_string()
+        );
+        // 不存在的路径不做规范化，原样返回
+        let miss = d.path().join("nope");
+        assert_eq!(
+            cache_path_line(CacheFormat::Abspath, &miss),
+            miss.display().to_string()
+        );
+    }
+
+    #[test]
+    fn cache_format_selection() {
+        use clap::Parser as _;
+        let c = Cli::try_parse_from(["rip", "cache", "--format", "abspath", "dir"]).unwrap();
+        assert!(matches!(&c.cmd, Cmd::Cache(a) if a.format == CacheFormat::Abspath));
+        let c2 = Cli::try_parse_from(["rip", "cache", "info"]).unwrap();
+        assert!(matches!(&c2.cmd, Cmd::Cache(a) if a.format == CacheFormat::Human));
+        assert!(Cli::try_parse_from(["rip", "cache", "--format", "nope", "dir"]).is_err());
+    }
+
+    #[test]
+    fn require_hashes_pins() {
+        let ok = vec![Requirement::parse("six==1.16.0").unwrap()];
+        assert!(check_hash_pins(&ok).is_ok());
+        let bad = vec![
+            Requirement::parse("six").unwrap(),
+            Requirement::parse("requests>=2").unwrap(),
+        ];
+        assert_eq!(hash_pin_offenders(&bad).len(), 2);
+        let e = check_hash_pins(&bad).unwrap_err().to_string();
+        assert!(e.starts_with("ERROR: In --require-hashes mode"));
+        assert!(e.contains("\n    six"));
+        assert!(e.contains("\n    requests>=2"));
+    }
+
+    #[test]
+    fn mirror_trusted_host_flag() {
+        let url = "https://example.com/simple";
+        assert!(mark_trusted(&[String::new()], url));
+        assert!(mark_trusted(&["example.com".to_string()], url));
+        assert!(!mark_trusted(&["other.com".to_string()], url));
+        assert!(!mark_trusted(&[], url));
+    }
+
+    #[test]
+    fn new_options_parse() {
+        use clap::Parser as _;
+        let cases: Vec<Vec<&str>> = vec![
+            vec!["rip", "show", "--trusted-host", "example.com", "pip"],
+            vec!["rip", "--trusted-host", "example.com", "check"],
+            vec![
+                "rip",
+                "list",
+                "--exclude",
+                "pip",
+                "--index-url",
+                "https://pypi.org/simple",
+                "--extra-index-url",
+                "https://mirror/simple",
+                "--find-links",
+                "D:\\links",
+                "--no-index",
+            ],
+            vec!["rip", "freeze", "--exclude", "pip", "--skip", "wheel"],
+            vec!["rip", "config", "--editor", "cmd /c true", "--edit"],
+            vec![
+                "rip",
+                "download",
+                "--require-hashes",
+                "--progress-bar",
+                "raw",
+                "-d",
+                "D:\\dl",
+                "six",
+            ],
+            vec![
+                "rip",
+                "wheel",
+                "-c",
+                "cons.txt",
+                "-e",
+                "D:\\proj",
+                "--no-verify",
+                "--build-option",
+                "x",
+                "--progress-bar",
+                "off",
+                "--require-hashes",
+                "-C",
+                "k=v",
+                "-w",
+                "D:\\wh",
+                "six",
+            ],
+        ];
+        for c in cases {
+            Cli::try_parse_from(&c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
+        }
     }
 }

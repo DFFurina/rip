@@ -2,6 +2,28 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.4.0] - 2026-12-09
+
+### Added
+
+- 完整接受 pip 的选项面：`pip <cmd> --help` 列出的长选项在对应子命令上一项不缺（离线探测器逐项调用，`install`/`download`/`wheel`/`list`/`show`/`freeze`/`cache`/`config`/`check`/`debug`/`hash`/`completion`/`inspect`/`uninstall` 的「不接受」数全部为 0）。
+- `--trusted-host <hostname>` 提为全局选项（`global = true`，可重复）：`show`/`freeze`/`cache`/`config`/`check`/`debug`/`hash`/`completion`/`inspect`/`uninstall` 等全部子命令都接受它，子命令前后位置均可；语义不变（允许 http、不做证书链降级）。`rip mirror add <name> <url> --trusted-host` 改由该全局项判定（裸给即标可信，给出与镜像 host 相同的主机名同样标可信），子命令行为不变。
+- `list`：`-i/--index-url`、`--extra-index-url`、`-f/--find-links`、`--no-index`（`--outdated` 走同一套索引选项，自定义源/镜像可直接查询）与 `--exclude <pkg>`（按 canonical name 排除，对 `columns`/`freeze`/`json` 三种格式都生效）。
+- `freeze`：`--exclude <pkg>`，与 `--skip` 同义，两个都给时取并集。
+- `cache`：`--format human|abspath`；`abspath` 只输出规范化绝对路径（`dir` 一行，`info` 依次给 HTTP 缓存、wheel 缓存、缓存根），`human` 与原有输出一致。
+- `config`：`--editor <cmd>` 与 `--edit` 搭配，前台调用编辑器（未给则读 `$VISUAL`/`$EDITOR`），成功退出后打印 `Writing to <path>`；都没有时报 `ERROR: no editor found; set $VISUAL, $EDITOR or pass --editor` 退出 1。
+- `download`：`--require-hashes`（需求必须 `==` 钉版本，否则报 pip 同款错误并退出 1）与 `--progress-bar <mode>`（接受 `off`/`on`/`raw`，`raw` 等价 `on`）。
+- `wheel`：`-c/--constraint`（参与解析不安装）、`-e/--editable`（PEP 660 构建，产出 `*-0.editable-py3-none-any.whl`）、`--require-hashes`、`--progress-bar`、`--no-verify` 与 `--build-option`（后两者接受并各打一行 WARNING，pip 已废弃，建议改用 `-C`）。
+- 上一轮补齐的 install 选项面在文档中逐条标注：PEP 668 守卫与 `--break-system-packages`、`--upgrade-strategy`、`--prefer-binary`、`-C/--config-settings`、`--src`、`--cache-dir`、`--root-user-action`、`--platform/--python-version/--implementation/--abi`。
+
+### Fixed
+
+- `docs/COMPAT.md` 订正两处过时结论：`download --no-binary` 已支持 sdist 构建（不再标 ⚠️）；`completion` 四种 shell 全部实现、脚本列出全部 19 个子命令（不再标「前三者已实现」）。
+- `docs/COMPAT.md` 把上一轮新增的选项从 ❌/⚠️ 改为 ✅ 并写清行为（`--progress-bar` 的 `raw`、`--break-system-packages`、`-C/--config-settings` 此前分别被标成 ⚠️/❌/❌）。
+- `docs/COMPAT.md`、`README.md` 中 `pip config edit`「未实现」的说法删除（本轮已实现）。
+- `rip --version`（`-V`）此前会因缺子命令直接报错（`requires a subcommand but one was not provided`）：改用 clap 标准版本选项并开启 `propagate_version`，`rip --version` 输出 `rip <版本>` 退出 0，`rip <子命令> --version` 同样可用。
+- `--cert` / `--client-cert` 接入 TLS 后端：CLI 侧把 PEM 路径经 `IndexConfig.tls` 交给 `src/core/tls.rs`，不再只打「已忽略 / 使用平台信任库」的告警；路径读不到时后端打 `WARNING: ignoring TLS options: …` 后回退默认信任配置。
+
 ## [0.3.0] - 2026-12-08
 
 ### Added
@@ -84,3 +106,4 @@
 [0.1.3]: https://github.com/DFFurina/rip/releases/tag/v0.1.3
 [0.2.0]: https://github.com/DFFurina/rip/releases/tag/v0.2.0
 [0.3.0]: https://github.com/DFFurina/rip/releases/tag/v0.3.0
+[0.4.0]: https://github.com/DFFurina/rip/releases/tag/v0.4.0
