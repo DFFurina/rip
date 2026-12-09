@@ -2,6 +2,13 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.5.1] - 2026-12-09
+
+### Fixed
+
+- 非 Windows 的日志时间戳代码里有一处多余的 s i64，在 CI 的 ubuntu/macOS 上触发 clippy unnecessary_cast（-D warnings 直接把构建打断）；该分支本地 Windows 从不参与编译，所以只在 CI 暴露。
+- 两个依赖进程环境变量的单测（index 的代理优先级、keyring 的用户名选择）改为纯函数 + 本地映射：原来它们在并行测试里读写全局环境而互相干扰，且 ip_proxy 那条断言隐含依赖 Windows 的"环境变量名不区分大小写"（Linux 上必然失败）。生产逻辑不变。
+- 日历换算与 UTC 时间戳拆分出来，**在所有平台都参与编译与单测**（此前只在非 Windows 编译，Windows 上的本地门禁覆盖不到）。
 ## [0.5.0] - 2026-12-09
 
 ### Added
@@ -131,3 +138,4 @@
 [0.3.0]: https://github.com/DFFurina/rip/releases/tag/v0.3.0
 [0.4.0]: https://github.com/DFFurina/rip/releases/tag/v0.4.0
 [0.5.0]: https://github.com/DFFurina/rip/releases/tag/v0.5.0
+[0.5.1]: https://github.com/DFFurina/rip/releases/tag/v0.5.1
