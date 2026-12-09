@@ -68,6 +68,22 @@ $dropSixQuiet = {
 # $ctx.Mirrors（真实路径）只用于「真实文件 sha256 前后一致」这类硬断言。
 $mirEnv = @{ 'RIP_MIRRORS_FILE' = '{TMP}\mirrors.json' }
 
+# TLS 用例的前置探测：badssl 有时 TCP 通但握手极慢，rip 自己会卡到连接超时（实测 90 秒没回来）。
+# 这里只探 TCP 通不通，握手卡顿交给用例自己的 180 秒超时兜底。
+# 不用 SslStream 握手做探测：它的证书回调跑在别的线程上，PS 5.1 的 scriptblock 在那里没有 runspace
+$tlsSkipIf = {
+    param($ctx)
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $ar = $c.BeginConnect('self-signed.badssl.com', 443, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne(5000, $false)) { return 'tcp connect timeout' }
+        $c.EndConnect($ar)
+        return ''
+    }
+    catch { return ('tcp connect failed: ' + $_.Exception.Message) }
+    finally { $c.Close() }
+}
+
 # 在用例的临时 store 里预置一个源；失败就抛给用例
 function Add-TempMirror {
     param($ctx, [string]$name, [string]$url, [int]$prio = 5)
@@ -505,6 +521,225 @@ function Get-RipCases {
                 if ($ok.Count -lt 1) { return 'no mirror probed ok' }
                 return ''
             })
+
+        # ---- pip 选项面接受（离线）----
+        # 全局参数堆在一条命令里，只断言不出现 unexpected argument
+        (New-Case -Name 'flags_global_accepted' -Timeout 60000 `
+            -Arg @('--cache-dir', '{TMP}', '--no-input', '--debug', '--use-feature', 'x', '--use-deprecated', 'y',
+                '--exists-action', 'w', '--keyring-provider', 'subprocess', '--no-python-version-warning',
+                '--trusted-host', 'example.com', '--no-color', 'config', '--list') `
+            -Expect @('(?m)^config\.file=') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # --no-index 下解析不到 six 才是对的，所以期望 rc=nonzero，Reject 再兜一层
+        (New-Case -Name 'flags_install_accepted' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('install', '--no-index', '--dry-run', '--break-system-packages', '--upgrade-strategy', 'eager',
+                '--prefer-binary', '--root-user-action', 'ignore', '--ignore-requires-python', '--compile', '--no-clean',
+                '--check-build-dependencies', '--no-warn-conflicts', '--use-pep517', '-C', 'k=v', '--src', '{TMP}\src',
+                '--progress-bar', 'raw', 'six') `
+            -Expect @('(?i)(could not find|no matching distribution)') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # 下面十几条各挑子命令里之前会被拒的参数，只验能被解析
+        (New-Case -Name 'flags_list_accepted' -Timeout 60000 `
+            -Arg @('list', '-i', 'https://pypi.org/simple', '--extra-index-url', 'https://pypi.org/simple',
+                '-f', '{TMP}', '--no-index', '--exclude', 'pip', '--trusted-host', 'x') `
+            -Expect @('(?m)^Package\s+Version') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_show_accepted' -Timeout 60000 `
+            -Arg @('show', '--trusted-host', 'x', 'pip') `
+            -Expect @('(?m)^Name:\s*pip') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_freeze_accepted' -Timeout 60000 `
+            -Arg @('freeze', '--all', '--exclude', 'pip', '--skip', 'setuptools', '--trusted-host', 'x') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_cache_accepted' -Timeout 60000 `
+            -Arg @('cache', '--format', 'abspath', 'dir') `
+            -Expect @('(?m)^[A-Za-z]:\\') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # 这条会写 editor 键，把配置指到用例自己的 ini，不碰共享的 PIP_CONFIG_FILE
+        (New-Case -Name 'flags_config_accepted' -Timeout 60000 `
+            -Arg @('config', '--editor', 'cmd', '--trusted-host', 'x', '--list') `
+            -Env @{ 'PIP_CONFIG_FILE' = '{TMP}\pip.ini' } `
+            -Expect @('(?m)^config\.file=') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_check_accepted' -Timeout 60000 `
+            -Arg @('check', '--trusted-host', 'x') `
+            -Expect @('(?i)no broken requirements found') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_debug_accepted' -Timeout 60000 `
+            -Arg @('debug', '--trusted-host', 'x') `
+            -Expect @('(?i)python version') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_hash_accepted' -Timeout 60000 `
+            -Arg @('hash', '--trusted-host', 'x', '{TMP}\hash.bin') `
+            -Setup {
+                param($ctx)
+                Set-Content -LiteralPath (Join-Path $ctx.Tmp 'hash.bin') -Value 'e2e' -Encoding ASCII
+            } `
+            -Expect @('(?m)^--hash=sha256:[0-9a-fA-F]{64}') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_completion_accepted' -Timeout 60000 `
+            -Arg @('completion', '--bash', '--trusted-host', 'x') `
+            -Expect @('(?i)complete ') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_inspect_accepted' -Timeout 60000 `
+            -Arg @('inspect', '--trusted-host', 'x') `
+            -Expect @('"environment"') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        (New-Case -Name 'flags_uninstall_accepted' -Timeout 60000 `
+            -Arg @('uninstall', '--trusted-host', 'x', '--break-system-packages', '--root-user-action', 'ignore',
+                '-y', 'xyzzy12345') `
+            -Expect @('(?i)skipping') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # --require-hashes 下 six 未 pin 必然报错，所以期望 nonzero
+        (New-Case -Name 'flags_download_accepted' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('download', '--progress-bar', 'raw', '--require-hashes', '--prefer-binary', '--no-clean',
+                '--check-build-dependencies', '--use-pep517', '--src', '{TMP}\src', '--ignore-requires-python',
+                '-r', '{TMP}\requirements.txt', '-d', '{DL}') `
+            -Setup {
+                param($ctx)
+                Set-Content -LiteralPath (Join-Path $ctx.Tmp 'requirements.txt') -Value 'six' -Encoding ASCII
+            } `
+            -Expect @('(?i)must have their versions pinned with ==') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # 同样 --require-hashes + 未 pin，期望 nonzero；--no-index 保证这条离线
+        (New-Case -Name 'flags_wheel_accepted' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('wheel', '-c', '{TMP}\cons.txt', '--no-verify', '--build-option', 'x', '--progress-bar', 'raw',
+                '--require-hashes', '-C', 'k=v', '--no-index', '-w', '{DL}', 'six') `
+            -Setup {
+                param($ctx)
+                Set-Content -LiteralPath (Join-Path $ctx.Tmp 'cons.txt') -Value '# e2e' -Encoding ASCII
+            } `
+            -Expect @('(?i)(could not find|no matching distribution|must have their versions pinned)') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # --cert/--client-cert 也吃：证书文件缺失时 rip 给 ignoring TLS options 的 WARNING，说明选项已被解析
+        (New-Case -Name 'flags_tls_cert_accepted' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('install', '--cert', '{TMP}\ca.pem', '--client-cert', '{TMP}\cc.pem', '--no-index', 'six') `
+            -Expect @('(?i)ignoring TLS options') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # --version 回归位：三种写法都要 rc=0 且带版本号
+        (New-Case -Name 'version_flag' -Timeout 60000 `
+            -Arg @('--version') `
+            -Expect @('rip\s+\d+\.\d+\.\d+') `
+            -Validate {
+                param($ctx, $out)
+                foreach ($a in @(@('-V'), @('list', '--version'))) {
+                    $r = Invoke-RipStep -Arg $a -ctx $ctx
+                    if ($r.rc -ne 0) { return (($a -join ' ') + ' rc=' + $r.rc) }
+                    if (($r.out + $r.err) -notmatch '\d+\.\d+\.\d+') { return ('no version in ' + ($a -join ' ')) }
+                }
+                return ''
+            })
+
+        # ---- 选项语义（离线）----
+        # --exclude pip 生效的基线：不带它时 pip 应该在
+        (New-Case -Name 'exclude_list' -Timeout 60000 `
+            -Arg @('list', '--exclude', 'pip', '--format=freeze') `
+            -Reject @('(?m)^pip==') `
+            -Validate {
+                param($ctx, $out)
+                $a = Invoke-RipStep -Arg @('list', '--format=freeze') -ctx $ctx
+                if (($a.out + $a.err) -notmatch '(?m)^pip==\d') { return 'baseline list has no pip==' }
+                return ''
+            })
+
+        (New-Case -Name 'exclude_freeze' -Timeout 60000 `
+            -Arg @('freeze', '--all', '--exclude', 'pip', '--skip', 'setuptools') `
+            -Reject @('(?m)^(pip|setuptools)==') `
+            -Validate {
+                param($ctx, $out)
+                $a = Invoke-RipStep -Arg @('freeze', '--all') -ctx $ctx
+                if (($a.out + $a.err) -notmatch '(?m)^pip==\d') { return 'baseline freeze has no pip==' }
+                return ''
+            })
+
+        # abspath 只出路径一行；human 与不带 --format 的输出要一致
+        (New-Case -Name 'cache_abspath' -Timeout 60000 `
+            -Arg @('cache', '--format', 'abspath', 'dir') `
+            -Expect @('(?m)^[A-Za-z]:\\') `
+            -Validate {
+                param($ctx, $out)
+                $p = $out.Trim()
+                if ($p -ne $ctx.Cache) { return ('abspath ' + $p + ' != ' + $ctx.Cache) }
+                if (@($out -split "`r?`n" | Where-Object { $_.Trim() -ne '' }).Count -ne 1) { return 'not a single line' }
+                $h = Invoke-RipStep -Arg @('cache', '--format', 'human', 'dir') -ctx $ctx
+                $n = Invoke-RipStep -Arg @('cache', 'dir') -ctx $ctx
+                if (($h.out + $h.err).Trim() -ne ($n.out + $n.err).Trim()) { return 'human != plain' }
+                return ''
+            })
+
+        (New-Case -Name 'require_hashes_download' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('download', '--require-hashes', '-r', '{TMP}\requirements.txt', '-d', '{DL}') `
+            -Setup {
+                param($ctx)
+                Set-Content -LiteralPath (Join-Path $ctx.Tmp 'requirements.txt') -Value 'six' -Encoding ASCII
+            } `
+            -Expect @('(?i)must have their versions pinned with ==') `
+            -Reject @('(?i)(unexpected argument|unrecognized)'))
+
+        # --prefix 造出 EXTERNALLY-MANAGED；第二条带 --break-system-packages 就不再拦
+        (New-Case -Name 'pep668_guard' -Timeout 60000 -Exit 'nonzero' `
+            -Arg @('install', '--prefix', '{TMP}\pfx', '--no-index', 'six') `
+            -Env @{ 'VIRTUAL_ENV' = ''; 'RIP_TARGET' = '' } `
+            -Setup {
+                param($ctx)
+                $pfx = Join-Path $ctx.Tmp 'pfx'
+                New-Item -ItemType Directory -Force -Path (Join-Path $pfx 'Lib'), (Join-Path $pfx 'lib\python3.12') | Out-Null
+                Set-Content -LiteralPath (Join-Path $pfx 'Lib\EXTERNALLY-MANAGED') -Value 'e2e' -Encoding ASCII
+                Set-Content -LiteralPath (Join-Path $pfx 'lib\python3.12\EXTERNALLY-MANAGED') -Value 'e2e' -Encoding ASCII
+                $ctx.Pfx = $pfx
+            } `
+            -Expect @('(?i)externally-managed-environment') `
+            -Reject @('(?i)(unexpected argument|unrecognized)') `
+            -Validate {
+                param($ctx, $out)
+                $r = Invoke-RipStep -Arg @('install', '--prefix', $ctx.Pfx, '--no-index', '--break-system-packages', 'six') -ctx $ctx
+                if ($r.rc -eq 0) { return 'second run unexpectedly succeeded' }
+                if (($r.out + $r.err) -match '(?i)externally-managed-environment') { return 'still externally-managed with --break-system-packages' }
+                if (($r.out + $r.err) -notmatch '(?i)(could not find|no matching distribution)') { return 'second run error text unexpected' }
+                return ''
+            })
+
+        # --trusted-host 放全局位也能被吃下
+        (New-Case -Name 'trusted_host_global_position' -Timeout 60000 `
+            -Arg @('--trusted-host', 'x', 'show', 'pip') `
+            -Expect @('(?m)^Name:\s*pip') `
+            -Validate {
+                param($ctx, $out)
+                $r = Invoke-RipStep -Arg @('show', '--trusted-host', 'x', 'pip') -ctx $ctx
+                if ($r.rc -ne 0) { return ('subcmd-position show rc=' + $r.rc) }
+                if (($r.out + $r.err) -notmatch '(?m)^Name:\s*pip') { return 'subcmd-position show has no Name line' }
+                return ''
+            })
+
+        # ---- TLS（走系统信任库 / --trusted-host 跳过校验）----
+        # 自签站点默认必须被拒；--no-mirror-auto 保证不会回退到镜像拿到结果
+        (New-Case -Name 'tls_verify_default' -Tags @('net') -Timeout 180000 -Exit 'nonzero' -SkipIf $tlsSkipIf `
+            -Arg @('index', 'versions', 'six', '-i', 'https://self-signed.badssl.com/simple', '--no-mirror-auto') `
+            -Expect @('UnknownIssuer') `
+            -SkipMatch @('(?i)(name resolution|could not resolve|dns error|timed out|timeout|network is unreachable|connection refused|connect error|error sending request|returned status 5\d\d|proxy)'))
+
+        (New-Case -Name 'tls_trusted_host_skips' -Tags @('net') -Timeout 180000 -Exit @('0', 'nonzero') -SkipIf $tlsSkipIf `
+            -Arg @('index', 'versions', 'six', '-i', 'https://self-signed.badssl.com/simple', '--no-mirror-auto',
+                '--trusted-host', 'self-signed.badssl.com') `
+            -Expect @('unverified certificate') `
+            -Reject @('UnknownIssuer') `
+            -SkipMatch @('(?i)(name resolution|could not resolve|dns error|timed out|timeout|network is unreachable|connection refused|connect error|error sending request|returned status 5\d\d|proxy)'))
 
         # ---- 兼容面 ----
         (New-Case -Name 'py_module_version' -Exe 'py' -Arg @('-m', 'rip_cli', '--version') `

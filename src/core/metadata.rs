@@ -71,11 +71,55 @@ pub struct CoreMetadata {
     pub project_urls: Vec<(String, String)>,
     pub entry_points_raw: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// 头块之后的正文字节（pip 的 payload），按 '\n' 拼回、末尾不加多余换行
+    pub body: String,
 }
 
 /// 单行字段归一：换行与连续空白压成单个空格
 fn flat(v: &str) -> String {
     v.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// pip 的 email 解析器对折叠头做的 dedent：textwrap.dedent("        " + v)
+/// 单行值原样返回；纯空白行先归一成空行，再按所有行前导空白的公共前缀去掉
+pub fn redent(v: &str) -> String {
+    if !v.contains('\n') {
+        return v.to_string();
+    }
+    let s = format!("        {v}");
+    let lines: Vec<&str> = s.split('\n').collect();
+    let mut margin: Option<String> = None;
+    for l in &lines {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let ind: String = l.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+        margin = Some(match margin {
+            None => ind,
+            Some(m) => {
+                let mut o = String::new();
+                for (x, y) in m.chars().zip(ind.chars()) {
+                    if x != y {
+                        break;
+                    }
+                    o.push(x);
+                }
+                o
+            }
+        });
+    }
+    let m = margin.unwrap_or_default();
+    lines
+        .iter()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                l.strip_prefix(m.as_str()).unwrap_or(l).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 单值 String 字段：只取第一个头
@@ -96,26 +140,26 @@ fn seto(slot: &mut Option<String>, v: &str) {
 }
 
 /// RFC822 风格拆分：返回 (头列表（原顺序、保留重名、续行已展开）, 正文)
-fn split_headers(text: &str) -> (Vec<(String, String)>, String) {
+/// RFC822 风格拆分：返回 (头列表（原顺序、保留重名、续行已展开）, 正文行)
+fn split_headers(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut hs: Vec<(String, String)> = Vec::new();
-    let mut body = String::new();
+    let mut body: Vec<String> = Vec::new();
     let mut in_body = false;
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         if in_body {
-            body.push_str(line);
-            body.push('\n');
+            body.push(line.to_string());
             continue;
         }
-        if line.trim().is_empty() {
+        if line.is_empty() {
             in_body = true;
             continue;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
             if let Some(last) = hs.last_mut() {
                 last.1.push('\n');
-                last.1.push_str(line.trim_start());
+                last.1.push_str(line);
             }
             continue;
         }
@@ -128,9 +172,10 @@ fn split_headers(text: &str) -> (Vec<(String, String)>, String) {
 
 /// 解析 Core Metadata（METADATA / PKG-INFO）
 pub fn parse_metadata(text: &str) -> CoreMetadata {
-    let (hs, body) = split_headers(text);
+    let (hs, lines) = split_headers(text);
     let mut m = CoreMetadata {
         headers: hs,
+        body: lines.join("\n"),
         ..Default::default()
     };
     let hs = std::mem::take(&mut m.headers);
@@ -161,7 +206,8 @@ pub fn parse_metadata(text: &str) -> CoreMetadata {
             }
             "description" => {
                 if m.description.is_none() {
-                    let t = v.trim();
+                    let t = redent(v);
+                    let t = t.trim();
                     if !t.is_empty() {
                         m.description = Some(t.to_string());
                     }
@@ -169,7 +215,8 @@ pub fn parse_metadata(text: &str) -> CoreMetadata {
             }
             "license" => {
                 if m.license.is_none() {
-                    let t = v.trim();
+                    let t = redent(v);
+                    let t = t.trim();
                     if !t.is_empty() {
                         m.license = Some(t.to_string());
                     }
@@ -183,12 +230,94 @@ pub fn parse_metadata(text: &str) -> CoreMetadata {
     }
     m.headers = hs;
     if m.description.is_none() {
-        let b = body.trim();
+        let b = m.body.trim();
         if !b.is_empty() {
             m.description = Some(b.to_string());
         }
     }
     m
+}
+
+/// pip 的 METADATA_FIELDS 顺序与多值标记（来自 msg_to_json）
+const MD_FIELDS: [(&str, bool); 25] = [
+    ("Metadata-Version", false),
+    ("Name", false),
+    ("Version", false),
+    ("Dynamic", true),
+    ("Platform", true),
+    ("Supported-Platform", true),
+    ("Summary", false),
+    ("Description", false),
+    ("Description-Content-Type", false),
+    ("Keywords", false),
+    ("Home-page", false),
+    ("Download-URL", false),
+    ("Author", false),
+    ("Author-email", false),
+    ("Maintainer", false),
+    ("Maintainer-email", false),
+    ("License", false),
+    ("Classifier", true),
+    ("Requires-Dist", true),
+    ("Requires-Python", false),
+    ("Requires-External", true),
+    ("Project-URL", true),
+    ("Provides-Extra", true),
+    ("Provides-Dist", true),
+    ("Obsoletes-Dist", true),
+];
+
+fn raw_of(m: &CoreMetadata, field: &str) -> Option<String> {
+    m.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map(|(_, v)| redent(v))
+}
+
+fn raws_of(m: &CoreMetadata, field: &str) -> Vec<String> {
+    m.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map(|(_, v)| redent(v))
+        .collect()
+}
+
+/// Core Metadata 转 JSON：键名小写、'-' 换 '_'，多值字段给数组
+/// 键名与取值范围对齐 pip 的 msg_to_json（METADATA_FIELDS）
+pub fn metadata_json(m: &CoreMetadata) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    for (field, multi) in MD_FIELDS {
+        let key = field.to_lowercase().replace('-', "_");
+        if multi {
+            let vs = raws_of(m, field);
+            if vs.is_empty() {
+                continue;
+            }
+            o.insert(key, serde_json::json!(vs));
+            continue;
+        }
+        // 正文优先当 Description（pip 的 payload 覆盖同名头）
+        let v: Option<String> = if field == "Description" && !m.body.is_empty() {
+            Some(m.body.clone())
+        } else {
+            raw_of(m, field)
+        };
+        let Some(v) = v else { continue };
+        if key == "keywords" {
+            let items: Vec<String> = if v.contains(',') {
+                v.split(',').map(|x| x.trim().to_string()).collect()
+            } else {
+                v.split_whitespace().map(|x| x.to_string()).collect()
+            };
+            o.insert(key, serde_json::json!(items));
+        } else {
+            o.insert(key, serde_json::json!(v));
+        }
+    }
+    if !m.body.is_empty() {
+        o.insert("description".into(), serde_json::json!(m.body));
+    }
+    serde_json::Value::Object(o)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,6 +445,17 @@ pub fn parse_direct_url(text: &str) -> Option<DirectUrl> {
         return None;
     }
     Some(d)
+}
+
+/// 原样读 direct_url.json（inspect 要 pip 的 to_dict 形状：url + 三选一的 *_info）
+pub fn raw_direct_url(dir: &Path) -> Option<serde_json::Value> {
+    let t = read_text(&dir.join("direct_url.json"))?;
+    let v: serde_json::Value = serde_json::from_str(&t).ok()?;
+    let u = v.get("url").and_then(|x| x.as_str()).unwrap_or("");
+    if u.trim().is_empty() {
+        return None;
+    }
+    Some(v)
 }
 
 #[derive(Debug, Clone)]
@@ -461,7 +601,7 @@ fn build_dist(dir: &Path, dn: &str) -> InstalledDist {
         metadata: meta,
         direct_url: du,
         editable,
-        requested: inst.is_some(),
+        requested: dir.join("REQUESTED").is_file(),
         installer: inst,
     }
 }
@@ -763,7 +903,8 @@ mod tests {
         assert_eq!(x.display_name, "X");
         assert_eq!(x.version, "1.0");
         assert!(x.editable);
-        assert!(x.requested);
+        // requested 看 REQUESTED 文件，不是 INSTALLER（与 pip 一致）
+        assert!(!x.requested);
         assert_eq!(x.installer.as_deref(), Some("pip"));
         assert_eq!(
             installed_files(x).unwrap(),
@@ -831,5 +972,99 @@ mod tests {
         fs::write(d.path().join("INSTALLER"), "  \n").unwrap();
         assert!(read_installer(d.path()).is_none());
         assert!(read_installer(&d.path().join("nope")).is_none());
+    }
+
+    #[test]
+    fn fold_keeps_whitespace_only_line() {
+        // 折叠头里只有空格的续行不算正文分界（与 pip 的 email 解析器一致），
+        // 否则 License 之后的所有头都会被吞进正文
+        let m = parse_metadata(
+            "Name: c\nVersion: 1\nLicense: first\n        \n        second\nClassifier: X :: Y\n\nbody\n",
+        );
+        assert_eq!(m.license.as_deref(), Some("first\n\nsecond"));
+        assert_eq!(m.classifiers, vec!["X :: Y".to_string()]);
+        assert_eq!(m.body, "body\n");
+        let o = metadata_json(&m);
+        assert_eq!(o["license"], "first\n\nsecond");
+        assert_eq!(o["classifier"][0], "X :: Y");
+        assert_eq!(o["description"], "body\n");
+    }
+
+    #[test]
+    fn metadata_json_field_surface() {
+        let m = parse_metadata(SAMPLE);
+        let o = metadata_json(&m);
+        // 键名小写、'-' 换 '_'，多值字段给数组
+        let mut ks: Vec<String> = o.as_object().unwrap().keys().cloned().collect();
+        ks.sort();
+        assert_eq!(
+            ks,
+            vec![
+                "author",
+                "author_email",
+                "classifier",
+                "description",
+                "home_page",
+                "keywords",
+                "license",
+                "metadata_version",
+                "name",
+                "project_url",
+                "provides_extra",
+                "requires_dist",
+                "requires_python",
+                "summary",
+                "version",
+            ]
+        );
+        assert_eq!(o["name"], "Foo.Bar");
+        assert_eq!(o["metadata_version"], "2.1");
+        assert_eq!(o["classifier"].as_array().unwrap().len(), 2);
+        assert_eq!(o["requires_dist"][1], "tomli; python_version<\"3.11\"");
+        assert_eq!(
+            o["project_url"][0],
+            "Source, https://github.com/DFFurina/rip"
+        );
+        assert_eq!(o["provides_extra"][0], "dev");
+        assert!(o["name"].is_string());
+        // keywords 按空格/逗号切成数组
+        assert_eq!(o["keywords"], serde_json::json!(["pip", "rust"]));
+        // description 取正文（含结尾换行，与 pip 的 payload 一致）
+        assert_eq!(o["description"], "long text line1\nline2\n");
+        // 没有的头不出现
+        assert!(o.get("maintainer_email").is_none());
+        assert!(o.get("dynamic").is_none());
+        assert!(o.get("description_content_type").is_none());
+    }
+
+    #[test]
+    fn metadata_json_keywords_comma() {
+        let m = parse_metadata("Name: k\nVersion: 1\nKeywords: a, b ,c\n\nbody");
+        assert_eq!(
+            metadata_json(&m)["keywords"],
+            serde_json::json!(["a", "b", "c"])
+        );
+        // 无 Keywords 头时不写这个键
+        let m2 = parse_metadata("Name: k\nVersion: 1\n\nbody");
+        assert!(metadata_json(&m2).get("keywords").is_none());
+    }
+
+    #[test]
+    fn raw_direct_url_shape() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(raw_direct_url(d.path()).is_none());
+        fs::write(d.path().join("direct_url.json"), "not json").unwrap();
+        assert!(raw_direct_url(d.path()).is_none());
+        fs::write(d.path().join("direct_url.json"), r#"{"url":"  "}"#).unwrap();
+        assert!(raw_direct_url(d.path()).is_none());
+        fs::write(
+            d.path().join("direct_url.json"),
+            r#"{"url":"file:///w/x","dir_info":{"editable":true},"subdirectory":"sub"}"#,
+        )
+        .unwrap();
+        let v = raw_direct_url(d.path()).unwrap();
+        assert_eq!(v["url"], "file:///w/x");
+        assert_eq!(v["dir_info"]["editable"], true);
+        assert_eq!(v["subdirectory"], "sub");
     }
 }

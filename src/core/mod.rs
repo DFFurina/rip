@@ -3,6 +3,8 @@ pub mod config;
 pub mod error;
 pub mod index;
 pub mod install;
+pub mod keyring;
+pub mod lock;
 pub mod metadata;
 pub mod mirrors;
 pub mod pep425;

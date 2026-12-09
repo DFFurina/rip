@@ -25,7 +25,7 @@ pwsh 7 没装时用 `powershell -NoProfile -File tests/e2e/run_e2e.ps1 ...` 一�
 
 跑用例前设好 `VIRTUAL_ENV` / `RIP_TARGET` / `PIP_CACHE_DIR` / `PIP_CONFIG_FILE` / `PIP_DISABLE_PIP_VERSION_CHECK` / `PIP_NO_INPUT`，PATH 前面插 venv\Scripts，装/卸都落在 .e2e\venv，不碰主解释器环境。
 
-每条用例有独立临时目录 .e2e\tmp\<用例名>，install 类用例跑完会把 six 卸掉；单条用例 180 秒超时，超了 taskkill /T /F 杀进程树并判 FAIL。默认跑完删掉 .e2e\venv。
+每条用例有独立临时目录 .e2e\tmp\<用例名>，install 类用例跑完会把 six 卸掉；单条用例默认 180 秒超时，超了 taskkill /T /F 杀进程树并判 FAIL。选项面/语义用例给 60 秒，TLS 两条给 180 秒。默认跑完删掉 .e2e\venv。
 
 ## mirror 用例的配置隔离
 
@@ -42,6 +42,34 @@ pwsh 7 没装时用 `powershell -NoProfile -File tests/e2e/run_e2e.ps1 ...` 一�
 联网（net）：`install_jobs4` `install_single_thread` `install_jobs4_verbose` `mirror_test_rounds1`（单条给了 90s 超时，测 6 个源）
 
 只跑这些：`-Filter 'mirror|jobs|help_'`。
+
+## pip 选项面 / 选项语义（离线）
+
+选项面（只断言不出现 `unexpected argument`，`-Reject @('(?i)(unexpected argument|unrecognized)')`）：
+
+- 全局：`flags_global_accepted`（一条命令堆 `--cache-dir --no-input --debug --use-feature --use-deprecated --exists-action --keyring-provider --no-python-version-warning --trusted-host --no-color`）
+- `flags_install_accepted`：install 的 `--upgrade-strategy --prefer-binary --root-user-action --ignore-requires-python --compile --no-clean --check-build-dependencies --no-warn-conflicts --use-pep517 -C --src --progress-bar`
+- 各子命令一条：`flags_list_accepted` `flags_show_accepted` `flags_freeze_accepted` `flags_cache_accepted` `flags_config_accepted` `flags_check_accepted` `flags_debug_accepted` `flags_hash_accepted` `flags_completion_accepted` `flags_inspect_accepted` `flags_uninstall_accepted` `flags_download_accepted` `flags_wheel_accepted`
+- `version_flag`：`--version` / `-V` / `list --version` 三种写法都 rc=0 且带版本号
+
+`install`、`download`、`wheel` 带 `--no-index` 或 `--require-hashes` 时按设计必然失败（解析不到包 / 未 pin 版本），所以这三条期望 `-Exit 'nonzero'`，再用 `-Reject` 兜住参数被拒的情况。`flags_config_accepted` 会写 editor 键，用 `-Env @{ 'PIP_CONFIG_FILE' = '{TMP}\pip.ini' }` 指到用例自己的 ini。
+
+语义：
+
+- `exclude_list` `exclude_freeze`：`--exclude pip` 后 `pip==` 行为 0，validate 里再跑一次不带 `--exclude` 的证明基线里有
+- `cache_abspath`：`cache --format abspath dir` 只输出一行绝对路径且等于 `PIP_CACHE_DIR`；`--format human dir` 与裸 `cache dir` 输出逐字一致
+- `require_hashes_download`：未 pin 的 requirements 触发 `must have their versions pinned with ==`
+- `pep668_guard`：setup 造 `<TMP>\pfx\Lib\EXTERNALLY-MANAGED` 与 `lib\python3.12\EXTERNALLY-MANAGED`，`--prefix` 下安装被 `externally-managed-environment` 拦住，validate 里加 `--break-system-packages` 后该文案必须消失
+- `trusted_host_global_position`：`rip --trusted-host x show pip` 与 `rip show --trusted-host x pip` 都 rc=0
+
+## TLS 用例（net）
+
+- `tls_verify_default`：`index versions six -i https://self-signed.badssl.com/simple --no-mirror-auto` 必须非 0 退出且输出含 `UnknownIssuer`
+- `tls_trusted_host_skips`：同上加 `--trusted-host self-signed.badssl.com`，必须出现 `unverified certificate` 的 WARNING 且不再出现 `UnknownIssuer`（站点上没这个项目，所以 HTTP 报错也算通过，rc 不限）
+
+`--no-mirror-auto` 是必须的：不加时 rip 会回退到镜像源拿到结果，rc 变 0，就不能证明证书校验生效了。两条都带 `-SkipMatch`，网络/DNS 不通或站点 5xx 时判 SKIP；另外还用 `-SkipIf` 先 TCP 探一次 `self-signed.badssl.com:443`（5 秒），TCP 不通直接 SKIP。badssl 有时 TCP 通但握手极慢，rip 自己要卡到连接超时（实测 90 秒没回来），所以两条超时给到 180 秒——慢到这个地步再让 `-SkipMatch` 兜住，而不是让 harness 杀掉判 FAIL。
+
+探测只用 TCP 不用 SslStream：SslStream 的证书回调跑在别的线程上，PS 5.1 的 scriptblock 在那里没有 runspace，会直接抛异常。
 
 ## 怎么看报告
 

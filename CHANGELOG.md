@@ -15,6 +15,9 @@
 - `download`：`--require-hashes`（需求必须 `==` 钉版本，否则报 pip 同款错误并退出 1）与 `--progress-bar <mode>`（接受 `off`/`on`/`raw`，`raw` 等价 `on`）。
 - `wheel`：`-c/--constraint`（参与解析不安装）、`-e/--editable`（PEP 660 构建，产出 `*-0.editable-py3-none-any.whl`）、`--require-hashes`、`--progress-bar`、`--no-verify` 与 `--build-option`（后两者接受并各打一行 WARNING，pip 已废弃，建议改用 `-C`）。
 - 上一轮补齐的 install 选项面在文档中逐条标注：PEP 668 守卫与 `--break-system-packages`、`--upgrade-strategy`、`--prefer-binary`、`-C/--config-settings`、`--src`、`--cache-dir`、`--root-user-action`、`--platform/--python-version/--implementation/--abi`。
+- `inspect` 字段面对齐 pip：`metadata` 按 pip 的 `msg_to_json`（`METADATA_FIELDS` 顺序与多值规则）映射，键名小写、`-` 换 `_`，`description` 取正文并按 pip 的口径去掉尾部那个多余换行；`environment` 改成 `packaging.markers.default_environment()` 的 11 个键（跑目标解释器取 `platform_release`/`platform_version`/`platform_machine`/`platform_python_implementation` 等真实值）；dist 条目补齐 `metadata_location`、`direct_url`（原样带 `dir_info`/`vcs_info`/`subdirectory`）与按 pip 判定给出的 `installer`/`requested`；`-l/--local` 真正生效（只留 `<prefix>` 下的发行版），`requested` 改为看 `REQUESTED` 文件而不是 `INSTALLER`。
+- `lock` 按 PEP 751 补全：`environments`/`requires-python`、`[[packages]]` 的 `marker`/`requires-python`/`index`/`dependencies`（只记当前环境下真正生效的依赖，表数组 `{name, version}`）、`[[packages.wheels]]` 的 `size`、以及 sdist 的 `[packages.sdist]`；`index` 按文件 URL 前缀归属到主源或 `--extra-index-url`，URL 一律去凭据。
+- `--keyring-provider auto|disabled|subprocess|import` 真正生效：索引返回 401/403 时调 `keyring get <服务名> <用户名>` 取密码并按 Basic 认证重试，服务名 = 去凭据补尾斜杠的索引 URL（退而 netloc），用户名 = 索引 URL 的 userinfo > `RIP_KEYRING_USERNAME` > `PIP_KEYRING_USERNAME` > `__token__`；`auto` 在 `--no-input` 下不查，`subprocess`/`import` 强制查且取不到直接报错，`import` 走 CLI 而不做进程内 import。rip 只在显式给出该选项时才探测，默认 `auto` 不额外发请求。
 
 ### Fixed
 
@@ -23,6 +26,9 @@
 - `docs/COMPAT.md`、`README.md` 中 `pip config edit`「未实现」的说法删除（本轮已实现）。
 - `rip --version`（`-V`）此前会因缺子命令直接报错（`requires a subcommand but one was not provided`）：改用 clap 标准版本选项并开启 `propagate_version`，`rip --version` 输出 `rip <版本>` 退出 0，`rip <子命令> --version` 同样可用。
 - `--cert` / `--client-cert` 接入 TLS 后端：CLI 侧把 PEM 路径经 `IndexConfig.tls` 交给 `src/core/tls.rs`，不再只打「已忽略 / 使用平台信任库」的告警；路径读不到时后端打 `WARNING: ignoring TLS options: …` 后回退默认信任配置。
+- `inspect` 的 `installer` 此前无条件给 `rip`（`installer` 缺省时也造值）、`direct_url` 只给一个裸 URL 字符串、`--local` 被忽略：现在都按 pip 的 `_dist_to_dict` 判定与形状输出。
+- METADATA 解析两处对齐 pip 的 email 解析器：头/正文的分界只认真正空行（此前「只有空格的行」也算分界，`License:` 这类折叠头里出现这种行时，后面所有头都会被吞进正文，`classifier`/`requires_dist`/`project_url` 等成批丢失）；折叠头续行按 pip 的 `textwrap.dedent("        " + v)` 归一，不再一律剥掉缩进。
+- `--report` 的 `environment` 此前只有 4 个键、`download_info.archive_info` 只有 `hash`：现在前者是完整的 11 个标记键，后者同时给 `hash` 与 `hashes`，与 pip 的安装报告对齐。
 
 ## [0.3.0] - 2026-12-08
 

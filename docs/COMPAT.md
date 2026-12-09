@@ -22,7 +22,7 @@
 | `pip show` | Show information about installed packages. | `rip show` | ✅ | `-f/--files`、`--verbose` |
 | `pip freeze` | Output installed packages in requirements format. | `rip freeze` | ✅ | `--all`、`-r/--requirement`、`--exclude-editable` |
 | `pip check` | Verify installed packages have compatible dependencies. | `rip check` | ⚠️ | 校验已安装包的依赖版本冲突；不校验缺失的构建依赖 |
-| `pip inspect` | Inspect the python environment. | `rip inspect` | ⚠️ | `--json` 输出环境报告；字段面为 pip inspect 报告的子集 |
+| `pip inspect` | Inspect the python environment. | `rip inspect` | ✅ | 字段面与 pip 一致：顶层 `version`/`pip_version`/`installed`/`environment`；`environment` 是 `packaging.markers.default_environment()` 的 11 个键；每个 dist 给 `metadata`（pip 的 `msg_to_json` 规范键）/`metadata_location`/`installer`（有才给）/`requested`（`REQUESTED` 文件存在才给）/`direct_url`（有才给）；`-l/--local` 只留 prefix 下的发行版 |
 | `pip download` | Download packages. | `rip download` | ✅ | `-d/--dest`、`--no-deps`、`--only-binary` |
 | `pip wheel` | Build wheels from your requirements. | `rip wheel` | ✅ | 走 PEP 517 构建 sdist（隔离 venv + 后端钩子），并把 wheel 归档产出到 `-w/--wheel-dir` |
 | `pip hash` | Compute hashes of package archives. | `rip hash` | ✅ | `-a/--algorithm`，默认 `sha256`，输出格式与 pip 相同 |
@@ -33,7 +33,7 @@
 | `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 19 个子命令 |
 | `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
 | `pip search` | Search PyPI for packages. | `rip search` | ➖ | PyPI 已停用 XML-RPC search，pip 自身调用即报错；rip 只对仍提供该接口的第三方索引可用 |
-| `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ✅ | 生成 `pylock.toml`：`lock-version`/`created-by`/`[[packages]]`/`[[packages.wheels]]` + hashes；pip 侧仍是 experimental |
+| `pip lock` | Generate a lock file.（实验性，PEP 751） | `rip lock` | ✅ | 生成 `pylock.toml`：`lock-version`/`environments`/`requires-python`/`created-by`，`[[packages]]` 带 `name`/`version`/`marker`/`requires-python`/`index`/`dependencies`，`[[packages.wheels]]` 与 `[packages.sdist]` 带 `name`/`url`/`size`/`hashes`；只记录当前解释器实际选中的那个文件；pip 侧仍是 experimental |
 | （pip 无对应命令） | — | `rip mirror` | ➕ | 镜像源管理：`list`/`add`/`remove`/`enable`/`disable`/`use`/`test`/`current`；含测速与故障转移，配置写 `%APPDATA%\rip\mirrors.json` |
 
 pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`help` 不在早期 pip 文档的命令清单里，容易被漏掉；rip 在此基础上多出 `mirror`，共 **19** 个子命令。
@@ -55,9 +55,10 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `--require-virtualenv` | ✅ | ✅ | 非虚拟环境直接报错退出 |
 | `--debug` | ✅ | ⚠️ | 与 `-v` 叠加输出，不做异常向外抛出 |
 | `--log <path>` | ✅ | ❌ | 未实现追加日志文件 |
-| `--no-input` | ✅ | ❌ | 未实现；rip 不交互提问 |
+| `--no-input` | ✅ | ⚠️ | rip 不交互提问；只影响 `--keyring-provider auto`（给了 `--no-input` 就不查 keyring，对应 pip 的 `use_keyring = prompting or provider not in ["auto","disabled"]`） |
 | `--trusted-host <hostname>` | ✅ | ✅ | 全局选项，19 个子命令全部接受且可重复；允许 http 与自签名/无效 HTTPS 的主机，不做证书链降级；`rip mirror add <name> <url> --trusted-host` 靠它把该源标为可信 |
 | `--cert` / `--client-cert` | ✅ | ✅ | `--cert` 的 PEM CA 包追加进信任根（与系统信任库并用），`--client-cert` 作为客户端证书链交给 TLS 后端；路径读不到时打 `WARNING: ignoring TLS options: …` 后回退默认信任配置，请求照常继续 |
+| `--keyring-provider <provider>` | ✅ | ⚠️ | `auto`/`disabled`/`subprocess`/`import` 四值都认。rip 只在**显式给出**该选项时才探测索引（默认 `auto` 不探测，避免每条命令多一次索引请求）；索引返回 401/403 时调 `keyring get <服务名> <用户名>` 取密码并按 Basic 重试。服务名 = 去凭据且补尾斜杠的索引 URL，退而用 netloc（与 pip 一致）；用户名 = 索引 URL 的 userinfo > `RIP_KEYRING_USERNAME` > `PIP_KEYRING_USERNAME` > `__token__`。`auto` 在 `--no-input` 下不查，`subprocess`/`import` 强制查且取不到直接报错；`import` 走 CLI 而不在进程内 import `keyring`。凭据经 URL userinfo 传给 ureq，所以该索引相关的 WARNING 行会带出凭据（pip 会脱敏） |
 | `--no-color` | ✅ | ✅ | 关闭彩色输出 |
 | `--disable-pip-version-check` | ✅ | ➖ | rip 不做自身版本检查，无对应开关 |
 | `-j, --jobs <N>` | ➖ | ➕ | 并发下载数，默认 **8**；`RIP_JOBS` 兜底，命令行优先 |
@@ -150,6 +151,8 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `list` | `-o, --outdated`、`-u, --uptodate`、`-e, --editable`、`-l, --local`、`--user`、`--path`、`--format`、`--not-required`、`--exclude-editable`、`--exclude`、`-i, --index-url`、`--extra-index-url`、`-f, --find-links`、`--no-index` | ✅ | ✅ | 与 pip 同名同义；`--exclude` 按 canonical name 排除，对 `columns`/`freeze`/`json` 三种格式都生效；`--outdated` 走同一套索引选项（自定义源/镜像可直接用于查询） |
 | `show` | `-f, --files`、`--verbose` | ✅ | ✅ | |
 | `freeze` | `--all`、`-r`、`--local`、`--user`、`--path`、`--exclude-editable`、`--exclude` | ✅ | ✅ | `--exclude` 与 `--skip`（rip 扩展）同义，两个都给时取并集；`--exclude-editable` 不输出 `-e` 行；editable 与 VCS 的行形态见 3.1 |
+| `inspect` | `-l, --local`、`--user`、`--path` | ✅ | ✅ | 输出与 pip 同构；`--local` 只留 `<prefix>` 下的发行版，`--user` 只看 user-site，`--path` 直接指定目录 |
+| `lock` | `-r, --requirement`、`-o, --output`、`--pre`、`-i, --index-url`、`--extra-index-url`、`-f, --find-links` | ✅ | ✅ | `-r` 可多次；`index` 字段按文件 URL 前缀归属到主源/附加源，主源与 `--extra-index-url` 的先后顺序决定 URL 记录；写进锁文件的 URL 一律去掉凭据 |
 | `check` | 无选项 | ✅ | ✅ | |
 | `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary`、`--require-hashes`、`--progress-bar` | ✅ | ✅ | `--no-binary` 命中时下载 sdist 并走 PEP 517 构建成 wheel；`--require-hashes` 要求每条需求 `==` 钉版本，否则报 pip 同款错误并退出 1；`--progress-bar` 接受 `off`/`on`/`raw`（`raw` 等价 `on`） |
 | `wheel` | `-w, --wheel-dir`、`--no-deps`、`-c, --constraint`、`-e, --editable`、`--build-option`、`--no-verify`、`--progress-bar`、`--require-hashes`、`-C, --config-settings` | ✅ | ✅ | `-c` 参与解析但不安装；`-e` 走 PEP 660 可编辑构建，产出 `*-0.editable-py3-none-any.whl`；`--build-option`、`--no-verify` 接受并各打一行 WARNING（pip 已废弃，改用 `-C`）；`--progress-bar`/`--require-hashes` 同 `download` |
@@ -160,6 +163,14 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `debug` | `--verbose` | ✅ | ⚠️ | 兼容标签列表为简化计算 |
 | `uninstall` | `-y, --yes`、`-r, --requirement` | ✅ | ✅ | |
 | `completion` | `--bash`、`--zsh`、`--fish`、`--powershell` | ✅ | ✅ | 四种 shell 全部实现，脚本列出全部 19 个子命令 |
+
+### inspect / lock / keyring 的实际差异（0.4.0）
+
+三处此前「参数接受了但功能是空的/子集」的地方已补齐，仍有差异的只有下面这些：
+
+- `inspect`：键集合与取值与 pip 24.2 逐项对齐（真机三组：全局解释器 110 个包、临时 venv 里 13 个包、手工 `.dist-info`/`.egg-info` 两个包——`metadata` 键集合、dist 键集合、`environment` 11 个键**全部零差异**）。**仍存差异**：JSON 对象键序按字典序输出（serde_json 的 `Map` 是 BTreeMap），pip 保留插入顺序；没有 `direct_url.json` 的 legacy editable 安装，pip 会补一条合成的 `direct_url`（`url` + `dir_info.editable`），rip 不补；顶层不输出 `metadata_version`——pip 24.2 也没有这个顶层键，它在 `metadata.metadata_version` 里，rip 保持一致。
+- `lock`：`dependencies` 用 PEP 751 的表数组写法 `{name = "...", version = "..."}`（任务书里说的「依赖名列表」不是规范形状）；只记录**当前解释器实际选中的那个文件**，同一版本同时有 wheel 与 sdist 时不额外补 sdist；PEP 751 的 sdist 段是单表 `[packages.sdist]`（不是 `[[packages.sdists]]`）；`extras`/`dependency-groups`/`attestation-identities` 不写（单环境单次锁，没有 extras 概念）；`environments` 由目标解释器的 `sys_platform` 推出（`["sys_platform == 'win32'"]`）；`requires-python` 取各包 `>=` 下界的最大值；`upload-time` 索引页不提供，略过。pip 24.2 没有 `lock` 子命令（`ERROR: unknown command "lock"`），所以没有 pip 输出可比对，按 PEP 751 规范实现。
+- `keyring`：`--keyring-provider` 默认 `auto` 但 rip **不探测**，只有显式给出该选项时才在索引 401/403 时查 keyring（避免每条命令多一次请求）；`__token__` 与 `RIP_KEYRING_USERNAME`/`PIP_KEYRING_USERNAME` 是 rip 的扩展，pip 24.2 只认索引 URL 里的用户名，取不到就交互提问（`User for <netloc>:`）；凭据经 URL userinfo 传给 ureq，因此索引相关的 WARNING 会打印带凭据的 URL，pip 会脱敏成 `****`；凭据只注入索引 URL，索引页里若给的是**绝对**的跨主机文件 URL，下载那一步不会带上凭据（pip 按 netloc 复用凭据，能覆盖这种情况）。
 
 ### pip config 文件选项语义（核查结论）
 
@@ -230,3 +241,9 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 **复核记录（0.2.0）**：rip 0.2.0 已按 `src/` 复核（复核人：lead）。
 
 **复核记录（0.4.0）**：选项面按离线探测器逐子命令核对——以 `pip <cmd> --help` 列出的长选项为基准逐个调用 `rip <cmd> <flag>`，`install`/`download`/`wheel`/`list`/`show`/`freeze`/`cache`/`config`/`check`/`debug`/`hash`/`completion`/`inspect`/`uninstall` 的「不接受」数全部为 0（`install` 66/66，`download` 49/49，`wheel` 49/49，其余 24–40 项各自全通）。语义项另做真机验证：`--trusted-host` 在子命令前后均可给、`list --outdated` 走自定义索引、`--exclude` 按 canonical name 生效、`cache --format abspath` 只给绝对路径、`--editor` 由脚本化编辑器证明被调用、`download --require-hashes` 对未钉版本退出 1、`wheel -e` 产出 `*-0.editable-py3-none-any.whl`、`wheel -c` 约束生效。
+
+**复核记录（0.4.0 补充：inspect / lock / keyring）**：三种补充都做了真机对照。
+
+1. `inspect`：同一台机器上 `pip inspect` 与 `rip inspect`（目标同一解释器）用 `json.loads` 解析后逐 dist 比键集合与取值——全局解释器 110 个包、临时 venv 13 个包、手工造的 `.dist-info`（带 `INSTALLER`/`REQUESTED`/`direct_url.json`，含 `dir_info` + `subdirectory`）与只有 `PKG-INFO` 的 `.egg-info` 用 `--path` 对比，三组都零差异（`installer` 只在有 `INSTALLER` 时出现，`requested` 只在 `.dist-info` + `REQUESTED` 时出现，与 pip 的 `installed_with_dist_info` 判定一致）。比对过程中顺带修掉两个 METADATA 解析缺陷：只有空白的行不再被当成头/正文分界（`License:` 这类折叠头里出现「只有空格的行」时，此前会把后面所有头都吞进正文，cycler/kiwisolver/matplotlib 的 `classifier`/`requires_dist`/`project_url` 等全部丢失），折叠头的续行改按 pip 的 `textwrap.dedent("        " + v)` 归一（此前一律去掉续行缩进，非均匀缩进时与 pip 差一个空格）。`--report` 的安装报告也一并核对：条目键集合与 `requests` 的 `metadata` 键集合/取值与 pip 的 `--report` 完全一致。
+2. `lock`：`rip lock -r req1.txt -r req2.txt -o pylock.toml`（12 个包）用 `tomllib` 解析通过，`lock-version`/`created-by`/`requires-python`/`environments`/`[[packages]]`/`[[packages.wheels]]` 齐全；对本地 Basic 认证索引再加一次，`index` 与 wheel `url` 都不含凭据。
+3. `keyring`：起本地 Basic 认证的 PEP 503 索引（配一个记录的假 `keyring` CLI），验证四种情形——不带 keyring 支持时索引 401 导致安装失败且退出码不变；假 keyring 返回正确密码时安装成功（`Successfully installed demo-1.0`）；返回错误密码时仍是 401 失败；`--keyring-provider disabled` 时假 keyring 的调用日志根本不存在。同一索引上跑真 pip 24.2，pip 调的正是 `keyring get http://127.0.0.1:8123/simple/ demo`（服务名去凭据补尾斜杠、用户名取自索引 URL），rip 的命令行与之逐字节一致；不给用户名时 pip 转去交互提问（`User for 127.0.0.1:8123:`）且不查 keyring，rip 则用 `__token__` 兜底（见上节差异）。

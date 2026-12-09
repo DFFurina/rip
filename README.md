@@ -170,7 +170,7 @@ RIP_JOBS=4 RIP_MIRROR=ustc rip install requests
 | `pip show` | `rip show` | ✅ |
 | `pip freeze` | `rip freeze` | ✅ |
 | `pip check` | `rip check` | ⚠️ |
-| `pip inspect` | `rip inspect` | ⚠️ |
+| `pip inspect` | `rip inspect` | ✅ |
 | `pip download` | `rip download` | ✅ |
 | `pip wheel` | `rip wheel` | ⚠️ |
 | `pip hash` | `rip hash` | ✅ |
@@ -181,7 +181,7 @@ RIP_JOBS=4 RIP_MIRROR=ustc rip install requests
 | `pip completion` | `rip completion` | ⚠️ |
 | `pip help` | `rip help` | ✅ |
 | `pip search` | `rip search` | ➖ |
-| `pip lock` | `rip lock` | ❌ |
+| `pip lock` | `rip lock` | ✅ |
 | （pip 无对应命令） | `rip mirror` | ➕ |
 
 `➕` marks a rip extension with no pip equivalent: the `mirror` command plus the global options `-j, --jobs`, `--single-thread`, `--mirror` and `--no-mirror-auto`.
@@ -197,11 +197,13 @@ Per-option status for the full command surface, the global options, the `install
 ## Known limitations
 
 - `search` talks to the XML-RPC search API, which PyPI disabled; it only works against indexes that still serve it.
-- `lock` (PEP 751) is not implemented.
+- `lock` writes a single-environment `pylock.toml`: only the file actually selected for the current interpreter is recorded, so no extra sdist entry for a version that also has wheels. Keys are written in PEP 751 order.
+- `inspect` matches pip's field surface (`metadata` / `metadata_location` / `installer` / `requested` / `direct_url` plus the eleven `environment` markers). Two differences remain: JSON object keys are emitted in sorted order rather than pip's insertion order, and a legacy editable install without a `direct_url.json` gets no synthesised `direct_url` entry. The top-level `metadata_version` pip 24.2 does not emit is not emitted either; it lives in `metadata.metadata_version`.
 - Editable VCS installs keep their clone in `<cache>/src/<name>` (Windows: `%LOCALAPPDATA%\rip\src\<name>`) instead of pip's `<venv>/src/<name>`; `freeze` reads the git remote of that clone to print the `-e git+...` line.
 - `download` is a no-op for local directories and `git+` inputs.
 - `--user`, `--root` and `--prefix` are parsed, but the install target is the active interpreter's site-packages or the directory given by `-t/--target`.
-- No keyring integration, no self version check. `--cert` and `--client-cert` are handed to the TLS backend (an extra PEM CA bundle and a client certificate chain); `--trusted-host` skips the certificate chain check for the named hosts. A path that cannot be read only prints `WARNING: ignoring TLS options: ...` and falls back to the default trust configuration.
+- `--keyring-provider auto|disabled|subprocess|import` looks credentials up with the `keyring` CLI. Only an explicit `--keyring-provider` triggers the lookup (the default `auto` never probes, so no command gains an extra index request), the keyring service is the credential-free index URL with a trailing slash followed by the netloc, and the username comes from the index URL, then `RIP_KEYRING_USERNAME`, then `PIP_KEYRING_USERNAME`, then `__token__`. `import` runs the CLI instead of importing `keyring` in-process. Credentials travel as URL userinfo, so warning lines about that index print them.
+- No self version check. `--cert` and `--client-cert` are handed to the TLS backend (an extra PEM CA bundle and a client certificate chain); `--trusted-host` skips the certificate chain check for the named hosts. A path that cannot be read only prints `WARNING: ignoring TLS options: ...` and falls back to the default trust configuration.
 - Parallel downloads only pay off when the link or the server allows it: on a ~1.7 MB/s connection `numpy` (12.6 MB) took the same wall time in parallel and single-thread mode (7.2s vs 7.2s); chunked transfers help under high latency or per-connection throttling. Parallelising several packages does help: `requests` with 5 packages finished in 3.4s.
 
 ## Development

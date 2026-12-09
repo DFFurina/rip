@@ -12,6 +12,8 @@ use crate::core::install::{
     check_requirements, ext_managed, ext_managed_err, format_table, freeze_lines, installed_paths,
     is_root, root_action, scheme_for, show_dist, src_dir, FreezeOptions, InstallOptions, Installer,
 };
+use crate::core::keyring;
+use crate::core::lock;
 use crate::core::metadata::{self, InstalledDist};
 use crate::core::mirrors::{self, Mirror, MirrorSpeed, MirrorStore};
 use crate::core::pep425::TagSet;
@@ -526,11 +528,12 @@ fn boot(c: &Cli, ix: &IdxArgs, src: Option<&Path>, t: &TargetSpec) -> Result<Env
     }
     let tags = t.tags(&info);
     let menv = MarkerEnv::for_interp(&info);
-    let client = IndexClient::with_cache(
-        ix_config(&o),
-        Cache::open_root(o.no_cache, o.cache_dir.as_deref()),
-    );
-    let cache = client.cache().clone();
+    let cache = Cache::open_root(o.no_cache, o.cache_dir.as_deref());
+    let mut cfg = ix_config(&o);
+    if let Some(p) = keyring_provider(c) {
+        keyring::apply(&mut cfg, p, c.no_input, cache.clone())?;
+    }
+    let client = IndexClient::with_cache(cfg, cache.clone());
     Ok(Env {
         o,
         info: info.clone(),
@@ -540,6 +543,20 @@ fn boot(c: &Cli, ix: &IdxArgs, src: Option<&Path>, t: &TargetSpec) -> Result<Env
         cache,
         src: src_dir(&info, src),
     })
+}
+
+/// --keyring-provider 取值；未知值警告后按未给出处理
+fn keyring_provider(c: &Cli) -> Option<keyring::Provider> {
+    let raw = c.keyring_provider.as_deref()?;
+    match keyring::Provider::parse(raw) {
+        Some(p) => Some(p),
+        None => {
+            warn(&format!(
+                "--keyring-provider {raw} is not one of auto/disabled/import/subprocess; ignored"
+            ));
+            None
+        }
+    }
 }
 
 /// 全局选项里的 A 组项目：只在给定时才有输出
@@ -555,13 +572,6 @@ fn note_global(verbose: u8, c: &Cli) {
         }
         if c.exists_action.is_some() {
             eprintln!("  --exists-action accepted (no-op)");
-        }
-    }
-    if let Some(p) = &c.keyring_provider {
-        if p != "auto" && p != "disabled" {
-            warn(&format!(
-                "--keyring-provider {p} is ignored; rip does not use keyring"
-            ));
         }
     }
     for v in &c.use_feature {
@@ -1654,7 +1664,7 @@ fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
             eprintln!("Would install {}", names.join(" "));
         }
         if let Some(rp) = &a.report {
-            write_report(rp, &plans, &e.info)?;
+            write_report(rp, &plans, e)?;
         }
         return Ok(0);
     }
@@ -1734,7 +1744,7 @@ fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
         note(&e.o, &format!("Successfully installed {}", done.join(" ")));
     }
     if let Some(rp) = &a.report {
-        write_report(rp, &plans, &e.info)?;
+        write_report(rp, &plans, e)?;
     }
     Ok(0)
 }
@@ -1750,32 +1760,98 @@ fn root_prefix(root: &Path, prefix: &str) -> PathBuf {
     root.join(rel)
 }
 
+/// 元数据对象：键名与 pip 的 metadata_dict 一致（metadata.rs 负责映射）
 fn meta_obj(m: &metadata::CoreMetadata) -> serde_json::Value {
+    metadata::metadata_json(m)
+}
+
+/// pip 的 default_environment()：11 个标记键，取目标解释器的真实值
+fn marker_env(info: &InterpInfo, menv: &MarkerEnv) -> serde_json::Value {
     let mut o = serde_json::Map::new();
-    for (k, v) in &m.headers {
-        o.insert(k.clone(), serde_json::Value::String(v.clone()));
-    }
-    if o.is_empty() {
-        let mv = if m.metadata_version.is_empty() {
-            "2.1".to_string()
-        } else {
-            m.metadata_version.clone()
-        };
-        o.insert("Metadata-Version".into(), serde_json::json!(mv));
-        o.insert("Name".into(), serde_json::json!(m.name));
-        o.insert("Version".into(), serde_json::json!(m.version));
-        if let Some(s) = &m.summary {
-            o.insert("Summary".into(), serde_json::json!(s));
+    for k in MARKER_KEYS {
+        if let Some(v) = menv.get(k) {
+            o.insert(k.to_string(), serde_json::json!(v));
         }
     }
+    for (k, v) in probe_marker_env(info) {
+        o.insert(k, serde_json::json!(v));
+    }
     serde_json::Value::Object(o)
+}
+
+const MARKER_KEYS: [&str; 11] = [
+    "implementation_name",
+    "implementation_version",
+    "os_name",
+    "platform_machine",
+    "platform_release",
+    "platform_system",
+    "platform_version",
+    "python_full_version",
+    "platform_python_implementation",
+    "python_version",
+    "sys_platform",
+];
+
+/// packaging.markers.default_environment() 的等价脚本
+const MARKER_SCRIPT: &str = r#"
+import json, os, platform, sys
+v = sys.implementation.version
+n = "%d.%d.%d" % (v[0], v[1], v[2])
+rel = getattr(v, "releaselevel", "final")
+if rel != "final":
+    n += rel[0] + str(getattr(v, "serial", 0))
+d = {
+    "implementation_name": sys.implementation.name,
+    "implementation_version": n,
+    "os_name": os.name,
+    "platform_machine": platform.machine(),
+    "platform_release": platform.release(),
+    "platform_system": platform.system(),
+    "platform_version": platform.version(),
+    "python_full_version": platform.python_version(),
+    "platform_python_implementation": platform.python_implementation(),
+    "python_version": ".".join(platform.python_version_tuple()[:2]),
+    "sys_platform": sys.platform,
+}
+print(json.dumps(d))
+"#;
+
+/// 跑目标解释器取平台字段；失败就用 MarkerEnv 已填的值
+fn probe_marker_env(info: &InterpInfo) -> Vec<(String, String)> {
+    if info.executable.is_empty() {
+        return Vec::new();
+    }
+    let out = match std::process::Command::new(&info.executable)
+        .arg("-c")
+        .arg(MARKER_SCRIPT)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let txt = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = match serde_json::from_str(txt.trim()) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Some(o) = v.as_object() else {
+        return Vec::new();
+    };
+    let mut r: Vec<(String, String)> = Vec::new();
+    for k in MARKER_KEYS {
+        if let Some(s) = o.get(k).and_then(|x| x.as_str()) {
+            r.push((k.to_string(), s.to_string()));
+        }
+    }
+    r
 }
 
 fn empty_obj() -> serde_json::Value {
     serde_json::Value::Object(serde_json::Map::new())
 }
 
-fn write_report(path: &Path, plans: &[Plan], info: &InterpInfo) -> Result<()> {
+fn write_report(path: &Path, plans: &[Plan], e: &Env) -> Result<()> {
     let mut install: Vec<serde_json::Value> = Vec::new();
     for p in plans {
         let mut di = serde_json::Map::new();
@@ -1785,6 +1861,12 @@ fn write_report(path: &Path, plans: &[Plan], info: &InterpInfo) -> Result<()> {
         if let Some(h) = &p.hash {
             let mut ai = serde_json::Map::new();
             ai.insert("hash".into(), serde_json::json!(h));
+            // pip 的 archive_info 同时给 hash 与 hashes
+            if let Some((a, v)) = h.split_once('=') {
+                let mut hs = serde_json::Map::new();
+                hs.insert(a.to_string(), serde_json::json!(v));
+                ai.insert("hashes".into(), serde_json::Value::Object(hs));
+            }
             di.insert("archive_info".into(), serde_json::Value::Object(ai));
         }
         let md = match &p.whl {
@@ -1806,12 +1888,7 @@ fn write_report(path: &Path, plans: &[Plan], info: &InterpInfo) -> Result<()> {
         "version": "1",
         "pip_version": format!("rip {VER}"),
         "install": install,
-        "environment": {
-            "implementation_name": info.implementation,
-            "python_version": info.version,
-            "sys_platform": info.sys_platform,
-            "platform_machine": info.machine,
-        },
+        "environment": marker_env(&e.info, &e.menv),
     });
     let txt = serde_json::to_string_pretty(&doc)?;
     if path == Path::new("-") {
@@ -2397,58 +2474,51 @@ fn cmd_check(c: &Cli) -> Result<i32> {
     Ok(1)
 }
 
-fn marker_keys() -> [&'static str; 11] {
-    [
-        "implementation_name",
-        "implementation_version",
-        "os_name",
-        "platform_machine",
-        "platform_release",
-        "platform_system",
-        "platform_version",
-        "python_full_version",
-        "platform_python_implementation",
-        "python_version",
-        "sys_platform",
-    ]
+/// pip 的 -l/--local：只保留装在当前 prefix 下的发行版
+fn is_local(dist_info: &Path, prefix: &str) -> bool {
+    let p = std::fs::canonicalize(dist_info).unwrap_or_else(|_| dist_info.to_path_buf());
+    let pre = std::fs::canonicalize(prefix).unwrap_or_else(|_| PathBuf::from(prefix));
+    !pre.as_os_str().is_empty() && p.starts_with(&pre)
+}
+
+/// 单个已安装发行版的 inspect 条目；键序与 pip 一致
+fn dist_json(d: &InstalledDist) -> serde_json::Value {
+    let mut o = serde_json::Map::new();
+    o.insert("metadata".into(), meta_obj(&d.metadata));
+    o.insert(
+        "metadata_location".into(),
+        serde_json::json!(d.dist_info.to_string_lossy()),
+    );
+    if let Some(v) = metadata::raw_direct_url(&d.dist_info) {
+        o.insert("direct_url".into(), v);
+    }
+    if let Some(i) = &d.installer {
+        o.insert("installer".into(), serde_json::json!(i));
+    }
+    // pip 只在 .dist-info 目录（非 egg-info）上给 requested
+    if d.dist_info
+        .file_name()
+        .map(|n| n.to_string_lossy().ends_with(".dist-info"))
+        .unwrap_or(false)
+    {
+        o.insert("requested".into(), serde_json::json!(d.requested));
+    }
+    serde_json::Value::Object(o)
 }
 
 fn cmd_inspect(c: &Cli, a: &InspectArgs) -> Result<i32> {
     let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
-    let ds = metadata::list_installed(&paths)?;
-    let mut markers = serde_json::Map::new();
-    for k in marker_keys() {
-        if let Some(v) = e.menv.get(k) {
-            markers.insert(k.to_string(), serde_json::json!(v));
-        }
+    let mut ds = metadata::list_installed(&paths)?;
+    if a.local {
+        ds.retain(|d| is_local(&d.dist_info, &e.info.prefix));
     }
-    let mut installed: Vec<serde_json::Value> = Vec::new();
-    for d in &ds {
-        let mv = if d.metadata.metadata_version.is_empty() {
-            "2.1".to_string()
-        } else {
-            d.metadata.metadata_version.clone()
-        };
-        installed.push(serde_json::json!({
-            "metadata": meta_obj(&d.metadata),
-            "metadata_version": mv,
-            "installer": d.installer.clone().unwrap_or_else(|| "rip".to_string()),
-            "requested": d.requested,
-            "direct_url": d.direct_url.as_ref().map(|u| u.url.clone()),
-        }));
-    }
+    let installed: Vec<serde_json::Value> = ds.iter().map(dist_json).collect();
     let doc = serde_json::json!({
         "version": "1",
         "pip_version": format!("rip {VER}"),
-        "environment": {
-            "markers": serde_json::Value::Object(markers),
-            "python_version": e.info.version,
-            "sys_platform": e.info.sys_platform,
-            "platform_machine": e.info.machine,
-            "implementation_name": e.info.implementation,
-        },
         "installed": installed,
+        "environment": marker_env(&e.info, &e.menv),
     });
     println!("{}", serde_json::to_string_pretty(&doc)?);
     Ok(0)
@@ -2903,28 +2973,106 @@ fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
     };
-    let mut s = String::from("lock-version = \"1.0\"\ncreated-by = \"rip\"\n");
+    let ver: HashMap<String, String> = dists
+        .iter()
+        .map(|d| (d.name.clone(), d.version.clone()))
+        .collect();
+    let mk: HashMap<String, String> = roots
+        .iter()
+        .filter_map(|r| {
+            r.marker
+                .as_ref()
+                .map(|m| (r.canonical_name.clone(), m.to_string()))
+        })
+        .collect();
+    // 记录各包来自哪个索引：按 URL 前缀匹配，匹配不上退回主源；索引 URL 去掉凭据
+    let bases: Vec<String> = std::iter::once(e.client.cfg().index_url.clone())
+        .chain(e.client.cfg().extra_index_urls.iter().cloned())
+        .filter(|u| u.starts_with("http"))
+        .map(|u| lock::strip_creds(&u))
+        .collect();
+    let wdir = e.cache.wheel_dir();
+    let mut rps: Vec<String> = Vec::new();
+    let mut pkgs: Vec<lock::Pkg> = Vec::new();
     for rd in &dists {
-        s.push_str(&format!(
-            "\n[[packages]]\nname = \"{}\"\nversion = \"{}\"\n",
-            rd.name, rd.version
-        ));
+        let mut deps: Vec<(String, Option<String>)> = Vec::new();
+        let mut requires_python: Option<String> = None;
+        let mut wheels: Vec<lock::FileEntry> = Vec::new();
+        let mut sdist: Option<lock::FileEntry> = None;
+        let mut index: Option<String> = None;
         if let Some(lnk) = &rd.link {
+            let fe = file_entry(lnk);
+            index = bases
+                .iter()
+                .find(|b| lnk.url.starts_with(b.as_str()))
+                .or_else(|| bases.first())
+                .cloned();
             if lnk.is_wheel() {
-                s.push_str(&format!(
-                    "\n[[packages.wheels]]\nname = \"{}\"\nurl = \"{}\"\n",
-                    lnk.filename, lnk.url
-                ));
-                if let Some((alg, hx)) = lnk.hashes.first() {
-                    s.push_str(&format!("hashes = {{{alg} = \"{hx}\"}}\n"));
+                wheels.push(fe);
+                if let Ok(p) = e.client.download(lnk, &wdir) {
+                    if let Ok((m, _)) = metadata::read_metadata_from_wheel(&p) {
+                        requires_python = m.requires_python.clone();
+                        for d in &m.requires_dist {
+                            // 只记这个环境下真正生效的依赖（extra 未请求的不进锁）
+                            let Ok(rq) = pep508::Requirement::parse(d) else {
+                                continue;
+                            };
+                            if let Some(rm) = &rq.marker {
+                                if !rm.evaluate(&e.menv) {
+                                    continue;
+                                }
+                            }
+                            deps.push((
+                                rq.canonical_name.clone(),
+                                ver.get(&rq.canonical_name).cloned(),
+                            ));
+                        }
+                    }
                 }
+            } else if lnk.is_sdist() {
+                sdist = Some(fe);
             }
         }
+        deps.sort();
+        deps.dedup();
+        if let Some(rp) = &requires_python {
+            rps.push(rp.clone());
+        }
+        pkgs.push(lock::Pkg {
+            name: rd.name.clone(),
+            version: Some(rd.version.clone()),
+            marker: mk.get(&rd.name).cloned(),
+            requires_python,
+            index: index.clone(),
+            deps,
+            wheels,
+            sdist,
+        });
     }
-    std::fs::write(&a.output, s)
+    let doc = lock::Doc {
+        created_by: format!("rip {VER}"),
+        requires_python: lock::max_lower_bound(&rps),
+        environments: vec![format!("sys_platform == '{}'", e.info.sys_platform)],
+        pkgs,
+    };
+    std::fs::write(&a.output, doc.to_toml())
         .map_err(|e| fail(format!("Could not write {}: {e}", a.output.display())))?;
     println!("Wrote {}", a.output.display());
     Ok(0)
+}
+
+/// 候选文件转 pylock 的文件条目（URL 去凭据）
+fn file_entry(l: &FileLink) -> lock::FileEntry {
+    lock::FileEntry {
+        name: l.filename.clone(),
+        url: if l.url.is_empty() {
+            None
+        } else {
+            Some(lock::strip_creds(&l.url))
+        },
+        hashes: l.hashes.clone(),
+        size: l.size,
+    }
 }
 
 // ---------------- hash ----------------

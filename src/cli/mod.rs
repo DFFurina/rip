@@ -177,7 +177,7 @@ pub struct Cli {
         long = "keyring-provider",
         global = true,
         value_name = "PROVIDER",
-        help = "Enable the credential lookup via the keyring library if user input is allowed [auto, disabled]"
+        help = "Enable the credential lookup via the keyring library if user input is allowed [auto, disabled, import, subprocess]"
     )]
     pub keyring_provider: Option<String>,
     #[arg(
