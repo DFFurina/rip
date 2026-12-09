@@ -32,7 +32,8 @@ pub const CMDS: [&str; 19] = [
     name = "rip",
     version,
     about = "A Rust port of pip: install and manage Python packages",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    disable_version_flag = true
 )]
 pub struct Cli {
     #[arg(short = 'v', long = "verbose", global = true, action = ArgAction::Count,
@@ -126,11 +127,158 @@ pub struct Cli {
     pub python: Option<String>,
     #[arg(long = "no-color", global = true, help = "Suppress colored output")]
     pub no_color: bool,
+    #[arg(
+        short = 'V',
+        long = "version",
+        global = true,
+        help = "Show version and exit"
+    )]
+    pub version: bool,
+    #[arg(
+        long = "cache-dir",
+        global = true,
+        value_name = "DIR",
+        help = "Store the cache data in <dir>"
+    )]
+    pub cache_dir: Option<PathBuf>,
+    #[arg(long = "no-input", global = true, help = "Disable prompting for input")]
+    pub no_input: bool,
+    #[arg(
+        long = "no-python-version-warning",
+        global = true,
+        help = "Silence deprecation warnings for upcoming unsupported Pythons"
+    )]
+    pub no_python_version_warning: bool,
+    #[arg(
+        long = "debug",
+        global = true,
+        help = "Let unhandled exceptions propagate outside the main subroutine; same as -v"
+    )]
+    pub debug: bool,
+    #[arg(
+        long = "cert",
+        global = true,
+        value_name = "PATH",
+        help = "Path to PEM-encoded CA certificate bundle"
+    )]
+    pub cert: Option<PathBuf>,
+    #[arg(
+        long = "client-cert",
+        global = true,
+        value_name = "PATH",
+        help = "Path to SSL client certificate, a single file containing the private key and the certificate in PEM format"
+    )]
+    pub client_cert: Option<PathBuf>,
+    #[arg(
+        long = "keyring-provider",
+        global = true,
+        value_name = "PROVIDER",
+        help = "Enable the credential lookup via the keyring library if user input is allowed [auto, disabled]"
+    )]
+    pub keyring_provider: Option<String>,
+    #[arg(
+        long = "exists-action",
+        global = true,
+        value_name = "ACTION",
+        help = "Default action when a path already exists: (s)witch, (i)gnore, (w)ipe, (b)ackup"
+    )]
+    pub exists_action: Option<String>,
+    #[arg(
+        long = "use-feature",
+        global = true,
+        value_name = "FEATURE",
+        help = "Enable new functionality, that may be backward incompatible"
+    )]
+    pub use_feature: Vec<String>,
+    #[arg(
+        long = "use-deprecated",
+        global = true,
+        value_name = "FEATURE",
+        help = "Enable deprecated functionality, that will be removed in the future"
+    )]
+    pub use_deprecated: Vec<String>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
 
+/// install/download/wheel 共用的选项
+#[derive(Args, Debug, Clone, Default)]
+pub struct CommonArgs {
+    #[arg(long = "no-clean", help = "Don't clean up build directories")]
+    pub no_clean: bool,
+    #[arg(
+        long = "check-build-dependencies",
+        help = "Check the build dependencies when PEP517 is used"
+    )]
+    pub check_build_dependencies: bool,
+    #[arg(
+        long = "use-pep517",
+        help = "Use PEP 517 for building source distributions"
+    )]
+    pub use_pep517: bool,
+    #[arg(
+        long = "no-use-pep517",
+        hide = true,
+        help = "Disable PEP 517; accepted for pip compatibility"
+    )]
+    pub no_use_pep517: bool,
+    #[arg(
+        long = "global-option",
+        value_name = "OPTIONS",
+        action = ArgAction::Append,
+        help = "Extra global options to be supplied to the setup.py call before the install command"
+    )]
+    pub global_option: Vec<String>,
+    #[arg(
+        long = "prefer-binary",
+        help = "Prefer binary packages over source packages, even if the source packages are newer"
+    )]
+    pub prefer_binary: bool,
+    #[arg(
+        long = "src",
+        value_name = "DIR",
+        help = "Directory to check out editable projects into (default: <prefix>/src)"
+    )]
+    pub src: Option<PathBuf>,
+    #[arg(
+        long = "ignore-requires-python",
+        help = "Ignore the Requires-Python information"
+    )]
+    pub ignore_requires_python: bool,
+}
+
+/// 目标平台/解释器限制：install/download/wheel 的跨平台选择
+#[derive(Args, Debug, Clone, Default)]
+pub struct TargetArgs {
+    #[arg(
+        long = "platform",
+        value_name = "PLATFORM",
+        help = "Only use wheels compatible with <platform>"
+    )]
+    pub platform: Option<String>,
+    #[arg(
+        long = "python-version",
+        value_name = "VERSION",
+        help = "The Python interpreter version to use for wheel and Requires-Python compatibility checks"
+    )]
+    pub python_version: Option<String>,
+    #[arg(
+        long = "implementation",
+        value_name = "IMPL",
+        help = "Only use wheels compatible with Python implementation <impl>"
+    )]
+    pub implementation: Option<String>,
+    #[arg(
+        long = "abi",
+        value_name = "ABI",
+        help = "Only use wheels compatible with Python abi <abi>"
+    )]
+    pub abi: Option<String>,
+}
+
 #[derive(Subcommand, Debug)]
+// 子命令参数结构只在启动时构造一次，变体体积差异不影响性能
+#[allow(clippy::large_enum_variant)]
 pub enum Cmd {
     /// Install packages
     Install(InstallArgs),
@@ -246,6 +394,39 @@ pub struct InstallArgs {
     pub progress_bar: Option<String>,
     #[arg(long = "no-warn-script-location")]
     pub no_warn_script_location: bool,
+    #[arg(long = "no-warn-conflicts")]
+    pub no_warn_conflicts: bool,
+    #[arg(long = "compile", help = "Compile Python source files to bytecode")]
+    pub compile: bool,
+    #[arg(
+        long = "break-system-packages",
+        help = "Allow rip to modify an EXTERNALLY-MANAGED Python installation"
+    )]
+    pub break_system_packages: bool,
+    #[arg(
+        long = "upgrade-strategy",
+        value_name = "STRATEGY",
+        help = "Determines how dependency upgrading should be handled [only-if-needed, eager]"
+    )]
+    pub upgrade_strategy: Option<String>,
+    #[arg(
+        short = 'C',
+        long = "config-settings",
+        value_name = "KEY=VALUE",
+        action = ArgAction::Append,
+        help = "Settings to pass to the PEP 517 backend"
+    )]
+    pub config_settings: Vec<String>,
+    #[arg(
+        long = "root-user-action",
+        value_name = "ACTION",
+        help = "Action if rip is run as a root user [warn, ignore, fail] (default: warn)"
+    )]
+    pub root_user_action: Option<String>,
+    #[command(flatten)]
+    pub tgt: TargetArgs,
+    #[command(flatten)]
+    pub common: CommonArgs,
     #[command(flatten)]
     pub idx: IdxArgs,
 }
@@ -272,14 +453,10 @@ pub struct DownloadArgs {
     pub ignore_installed: bool,
     #[arg(long = "no-build-isolation")]
     pub no_build_isolation: bool,
-    #[arg(long = "platform", value_name = "PLATFORM")]
-    pub platform: Option<String>,
-    #[arg(long = "python-version", value_name = "VERSION")]
-    pub python_version: Option<String>,
-    #[arg(long = "implementation", value_name = "IMPL")]
-    pub implementation: Option<String>,
-    #[arg(long = "abi", value_name = "ABI")]
-    pub abi: Option<String>,
+    #[command(flatten)]
+    pub tgt: TargetArgs,
+    #[command(flatten)]
+    pub common: CommonArgs,
     #[command(flatten)]
     pub idx: IdxArgs,
 }
@@ -303,6 +480,16 @@ pub struct WheelArgs {
     pub pre: bool,
     #[arg(long = "no-build-isolation")]
     pub no_build_isolation: bool,
+    #[arg(
+        short = 'C',
+        long = "config-settings",
+        value_name = "KEY=VALUE",
+        action = ArgAction::Append,
+        help = "Settings to pass to the PEP 517 backend"
+    )]
+    pub config_settings: Vec<String>,
+    #[command(flatten)]
+    pub common: CommonArgs,
     #[command(flatten)]
     pub idx: IdxArgs,
 }
@@ -325,6 +512,17 @@ pub struct UninstallArgs {
     pub root: Option<PathBuf>,
     #[arg(long = "no-warn-script-location")]
     pub no_warn_script_location: bool,
+    #[arg(
+        long = "break-system-packages",
+        help = "Allow rip to modify an EXTERNALLY-MANAGED Python installation"
+    )]
+    pub break_system_packages: bool,
+    #[arg(
+        long = "root-user-action",
+        value_name = "ACTION",
+        help = "Action if rip is run as a root user [warn, ignore, fail] (default: warn)"
+    )]
+    pub root_user_action: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -657,6 +855,10 @@ pub struct HelpArgs {
 /// 入口：解析参数并把错误转成退出码
 pub fn run() -> i32 {
     let cli = Cli::parse();
+    if cli.version {
+        println!("rip {}", env!("CARGO_PKG_VERSION"));
+        return 0;
+    }
     match handlers::dispatch(cli) {
         Ok(rc) => rc,
         Err(e) => {

@@ -11,6 +11,123 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+/// `--src` / 默认可编辑克隆根：<prefix>/src（Windows 为 <prefix>\src）
+pub fn src_dir(info: &InterpInfo, src: Option<&Path>) -> PathBuf {
+    match src {
+        Some(p) => p.to_path_buf(),
+        None => {
+            let p = if info.prefix.is_empty() {
+                PathBuf::from(".")
+            } else {
+                PathBuf::from(&info.prefix)
+            };
+            p.join("src")
+        }
+    }
+}
+
+/// PEP 668 的三个探测位置（Unix/Windows/Debian dist-packages）
+fn ext_candidates(
+    info: &InterpInfo,
+    prefix: Option<&Path>,
+    purelib: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mm = format!("{}.{}", info.major, info.minor);
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in [Some(PathBuf::from(&info.prefix)), prefix.map(PathBuf::from)]
+        .into_iter()
+        .flatten()
+    {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        out.push(
+            p.join("lib")
+                .join(format!("python{mm}"))
+                .join("EXTERNALLY-MANAGED"),
+        );
+        out.push(p.join("Lib").join("EXTERNALLY-MANAGED"));
+    }
+    for p in [
+        Some(PathBuf::from(&info.purelib)),
+        purelib.map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(par) = p.parent() {
+            out.push(par.join("EXTERNALLY-MANAGED"));
+        }
+    }
+    out
+}
+
+/// 找到 EXTERNALLY-MANAGED 文件（PEP 668）
+pub fn ext_managed(
+    info: &InterpInfo,
+    prefix: Option<&Path>,
+    purelib: Option<&Path>,
+) -> Option<PathBuf> {
+    ext_candidates(info, prefix, purelib)
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// PEP 668 报错文案（externally-managed-environment）
+pub fn ext_managed_err() -> RipError {
+    RipError::Msg(
+        "error: externally-managed-environment\n\n\
+         This environment is externally managed\n\
+         (to install Python packages system-wide, try your system package manager)\n\n\
+         note: If you believe this is a mistake, pass --break-system-packages to override it.\n\
+         hint: See PEP 668 for the detailed specification."
+            .to_string(),
+    )
+}
+
+/// 是否以 root/管理员身份运行。
+///
+/// Unix 用 std::env 里最可靠的几个变量判断（USER/LOGNAME/HOME）；
+/// Windows 上 pip 本身不做 root 警告（win32 直接返回），这里同样始终视为非 root
+pub fn is_root() -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    std::env::var("USER").map(|v| v == "root").unwrap_or(false)
+        || std::env::var("LOGNAME")
+            .map(|v| v == "root")
+            .unwrap_or(false)
+        || std::env::var("HOME").map(|v| v == "/root").unwrap_or(false)
+}
+
+const ROOT_MSG: &str = "Running rip as the 'root' user can result in broken permissions and \
+conflicting behaviour with the system package manager, possibly rendering your system unusable. \
+It is recommended to use a virtual environment instead: https://pip.pypa.io/warnings/venv. \
+Use the --root-user-action option if you know what you are doing and want to suppress this warning.";
+
+/// `--root-user-action`：warn 提示 / ignore 静默 / fail 报错退出
+pub fn root_action(action: &str, root: bool) -> Result<()> {
+    match action {
+        "warn" => {
+            if root {
+                eprintln!("WARNING: {ROOT_MSG}");
+            }
+        }
+        "ignore" => {}
+        "fail" => {
+            if root {
+                return Err(RipError::Msg(format!("ERROR: {ROOT_MSG}")));
+            }
+        }
+        other => {
+            return Err(RipError::Msg(format!(
+                "ERROR: Invalid value for '--root-user-action': '{other}' (choose from 'warn', 'ignore', 'fail')"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// 安装位置布局
 #[derive(Debug, Clone)]
 pub struct Scheme {

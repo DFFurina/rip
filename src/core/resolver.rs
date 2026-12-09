@@ -21,6 +21,12 @@ pub struct ResolveOptions {
     /// `--only-binary` 命中即只接受 wheel（`:all:` 表示全部）
     pub only_binary: Vec<String>,
     pub no_binary: Vec<String>,
+    /// `--prefer-binary`：有 wheel 的旧版本优先于只有 sdist 的新版本
+    pub prefer_binary: bool,
+    /// `--upgrade-strategy eager`：传递依赖也不保留已安装版本
+    pub eager: bool,
+    /// `--ignore-requires-python`：跳过 Requires-Python 过滤
+    pub ignore_requires_python: bool,
     pub quiet: bool,
 }
 
@@ -168,7 +174,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
                 continue;
             }
             if let Some(rp) = &l.requires_python {
-                if !self.py_ok(rp) {
+                if !self.r.opts.ignore_requires_python && !self.py_ok(rp) {
                     continue;
                 }
             }
@@ -223,6 +229,10 @@ impl<'a, 'b> Ctx<'a, 'b> {
         }
         let mut cands: Vec<Candidate> = by_ver.into_values().collect();
         cands.sort_by(|a, b| b.version.cmp(&a.version));
+        // --prefer-binary：有兼容 wheel 的版本排在只有 sdist 的版本前面（稳定排序保留版本降序）
+        if self.r.opts.prefer_binary {
+            cands.sort_by_key(|c| c.wheel.is_none());
+        }
         cands.truncate(MAX_VERSIONS);
         // 不支持预发布时过滤掉预发布，除非没有别的选择
         if !self.r.opts.pre {
@@ -282,7 +292,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
             Some(l) => l.clone(),
             None => return Ok(Vec::new()),
         };
-        let dir = wheel_cache_dir();
+        let dir = self.r.client.cache().wheel_dir();
         let p = self.r.client.download(&l, &dir)?;
         let (md, _) = metadata::read_metadata_from_wheel(&p)?;
         Ok(md.requires_dist)
@@ -296,7 +306,7 @@ impl<'a, 'b> Ctx<'a, 'b> {
                 return Ok(metadata::parse_metadata(&t).requires_dist);
             }
         }
-        let dir = wheel_cache_dir();
+        let dir = self.r.client.cache().wheel_dir();
         let sd = self.r.client.download(s, &dir)?;
         let whl = crate::core::sdist::build_wheel(&sd, self.r.info, &dir, self.r.opts.quiet, &[])?;
         self.built.insert(key.clone(), whl.clone());
@@ -422,8 +432,16 @@ impl<'a, 'b> Ctx<'a, 'b> {
             self.leaves.push(name.clone());
         }
         let mut cands = self.candidates(&name)?;
-        // 未启用升级时，优先保留已安装版本
-        if !self.r.opts.upgrade && !self.r.opts.ignore_installed {
+        // 已安装版本优先：--ignore-installed 一律不保留；eager 策略下所有包都不保留；
+        // only-if-needed（默认）只升级用户点名的包，依赖满足的话留在原地
+        let keep_inst = if self.r.opts.ignore_installed || self.r.opts.eager {
+            false
+        } else if self.r.opts.upgrade {
+            !head.root
+        } else {
+            true
+        };
+        if keep_inst {
             if let Some(iv) = self.r.installed.get(&name) {
                 if let Ok(v) = Version::parse(iv) {
                     let all_ok = |cs: &[SpecifierSet]| {
@@ -531,11 +549,6 @@ impl<'a, 'b> Ctx<'a, 'b> {
         }
         added
     }
-}
-
-/// 下载/构建产物统一落在 rip 的 wheels 缓存目录
-fn wheel_cache_dir() -> PathBuf {
-    crate::core::index::Cache::open(false).wheel_dir()
 }
 
 fn req_ok_set(s: &SpecifierSet, v: &Version) -> bool {

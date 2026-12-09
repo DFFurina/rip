@@ -1,16 +1,16 @@
 // CLI 子命令实现
 use crate::cli::{
-    CacheArgs, CacheCmd, Cli, Cmd, CompletionArgs, ConfigArgs, DebugArgs, DownloadArgs, FreezeArgs,
-    HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs, InstallArgs, ListArgs,
-    ListFormat, LockArgs, MirrorArgs, MirrorCmd, SearchArgs, ShowArgs, UninstallArgs, WheelArgs,
-    CMDS,
+    CacheArgs, CacheCmd, Cli, Cmd, CommonArgs, CompletionArgs, ConfigArgs, DebugArgs, DownloadArgs,
+    FreezeArgs, HashArgs, HelpArgs, IdxArgs, IndexArgs, IndexCmd, InspectArgs, InstallArgs,
+    ListArgs, ListFormat, LockArgs, MirrorArgs, MirrorCmd, SearchArgs, ShowArgs, TargetArgs,
+    UninstallArgs, WheelArgs, CMDS,
 };
 use crate::core::config::{self, Config};
 use crate::core::error::{fail, Result, RipError};
 use crate::core::index::{Cache, FileLink, IndexClient, IndexConfig};
 use crate::core::install::{
-    check_requirements, format_table, freeze_lines, installed_paths, scheme_for, show_dist,
-    FreezeOptions, InstallOptions, Installer,
+    check_requirements, ext_managed, ext_managed_err, format_table, freeze_lines, installed_paths,
+    is_root, root_action, scheme_for, show_dist, src_dir, FreezeOptions, InstallOptions, Installer,
 };
 use crate::core::metadata::{self, InstalledDist};
 use crate::core::mirrors::{self, Mirror, MirrorSpeed, MirrorStore};
@@ -19,7 +19,7 @@ use crate::core::pep440::Version;
 use crate::core::pep508::{self, MarkerEnv, Requirement};
 use crate::core::pyenv::{self, InterpInfo};
 use crate::core::resolver::{self, ResolveOptions, ResolvedDist, Resolver};
-use crate::core::sdist::{self, BuildOpts};
+use crate::core::sdist::{self, cs_pairs, BuildOpts};
 use crate::core::vcs::{self, GitRef};
 use clap::CommandFactory;
 use std::collections::HashMap;
@@ -50,6 +50,8 @@ struct Opts {
     mirror: Option<String>,
     /// 本次实际当主源的命名源（None = 显式 URL 或无主源，不回写）
     mirror_main: Option<String>,
+    /// --cache-dir：覆盖缓存根目录
+    cache_dir: Option<PathBuf>,
 }
 
 /// 运行环境：解释器 + tag 表 + 索引客户端 + 缓存
@@ -60,6 +62,172 @@ struct Env {
     menv: MarkerEnv,
     client: IndexClient,
     cache: Cache,
+    /// 可编辑/VCS 的克隆根（--src 或 <prefix>/src）
+    src: PathBuf,
+}
+
+/// C 组目标限制：--platform/--python-version/--implementation/--abi
+#[derive(Debug, Clone, Default)]
+struct TargetSpec {
+    plat: Option<String>,
+    py: Option<String>,
+    imp: Option<String>,
+    abi: Option<String>,
+}
+
+impl TargetSpec {
+    fn of_install(a: &TargetArgs) -> TargetSpec {
+        TargetSpec {
+            plat: a.platform.clone(),
+            py: a.python_version.clone(),
+            imp: a.implementation.clone(),
+            abi: a.abi.clone(),
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.plat.is_some() || self.py.is_some() || self.imp.is_some() || self.abi.is_some()
+    }
+
+    /// 给定目标限制时按目标构造 tag 表，否则用本机
+    fn tags(&self, info: &InterpInfo) -> TagSet {
+        if !self.any() {
+            return TagSet::for_interp(info);
+        }
+        let mut f = info.clone();
+        if let Some(py) = &self.py {
+            let v: Vec<u32> = py
+                .split('.')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect();
+            let (maj, min, mic) = (
+                v.first().copied().unwrap_or(3) as u8,
+                v.get(1).copied().unwrap_or(0) as u8,
+                v.get(2).copied().unwrap_or(0) as u8,
+            );
+            f.major = maj;
+            f.minor = min;
+            f.micro = mic;
+            f.version = format!("{maj}.{min}.{mic}");
+            f.py_version_nodot = format!("{maj}{min}");
+            if f.version != info.version {
+                // 目标版本与本机不同：abi 附加标志不能沿用
+                f.abiflags = String::new();
+                f.debug = false;
+                f.gil_disabled = false;
+            }
+        }
+        if let Some(im) = &self.imp {
+            let low = im.to_ascii_lowercase();
+            f.implementation = match low.as_str() {
+                "cp" | "cpython" => "cpython".to_string(),
+                "pp" | "pypy" => "pypy".to_string(),
+                _ => low,
+            };
+        }
+        if let Some(ab) = &self.abi {
+            let mm = format!("{}{}", f.major, f.minor);
+            if let Some(rest) = ab.strip_prefix(&format!("cp{mm}")) {
+                f.abiflags = rest.to_string();
+            }
+        }
+        if let Some(p) = &self.plat {
+            set_plat(&mut f, p);
+        }
+        TagSet::for_interp(&f)
+    }
+}
+
+/// 目标平台名 -> 合成 InterpInfo 的平台字段（复用 pep425 的 tag 生成）
+fn set_plat(f: &mut InterpInfo, p: &str) {
+    let s = p.trim().to_ascii_lowercase().replace('-', "_");
+    f.glibc = None;
+    if s.is_empty() || s == "any" {
+        f.os_name.clear();
+        f.sys_platform.clear();
+        f.machine.clear();
+        f.platform.clear();
+        return;
+    }
+    if s.starts_with("win") {
+        f.os_name = "nt".to_string();
+        f.sys_platform = "win32".to_string();
+        let (mach, plat) = match s.as_str() {
+            "win_arm64" => ("ARM64", "win-arm64"),
+            "win32" => ("x86", "win32"),
+            _ => ("AMD64", "win-amd64"),
+        };
+        f.machine = mach.to_string();
+        f.platform = plat.to_string();
+        return;
+    }
+    if s.starts_with("macosx") {
+        let seg: Vec<&str> = s.split('_').collect();
+        let (ver, arch) = match seg.len() {
+            4 => (format!("{}.{}", seg[1], seg[2]), seg[3].to_string()),
+            3 => (seg[1].to_string(), seg[2].to_string()),
+            _ => ("11.0".to_string(), "arm64".to_string()),
+        };
+        f.os_name = "posix".to_string();
+        f.sys_platform = "darwin".to_string();
+        f.machine = arch.clone();
+        f.platform = format!("macosx-{ver}-{arch}");
+        return;
+    }
+    // linux 系：manylinux/linux_<arch>；musllinux 等未知形态退化成 linux_<arch>
+    f.os_name = "posix".to_string();
+    f.sys_platform = "linux".to_string();
+    let arch = s.rsplit('_').next().unwrap_or("x86_64").to_string();
+    f.machine = arch.clone();
+    f.platform = format!("linux-{}", arch.replace('_', "-"));
+    f.glibc = glibc_of(&s);
+}
+
+/// manylinux 标签 -> glibc 版本
+fn glibc_of(s: &str) -> Option<(u32, u32)> {
+    let b = s.strip_prefix("manylinux")?;
+    for (tag, v) in [("1_", (2u32, 5u32)), ("2010_", (2, 12)), ("2014_", (2, 17))] {
+        if b.starts_with(tag) {
+            return Some(v);
+        }
+    }
+    let mut it = b.trim_start_matches('_').split('_');
+    let maj: u32 = it.next()?.parse().ok()?;
+    let min: u32 = it.next()?.parse().ok()?;
+    Some((maj, min))
+}
+
+/// pip 的 check_dist_restriction：目标平台限制必须配 --no-deps 或 --only-binary=:all:
+fn check_dist(
+    t: &TargetSpec,
+    no_deps: bool,
+    only_binary: &[String],
+    no_binary: &[String],
+    target: Option<&Path>,
+    dry: bool,
+) -> Result<()> {
+    if !t.any() {
+        return Ok(());
+    }
+    let bin_all = only_binary.iter().any(|x| x == ":all:");
+    let nb: Vec<&String> = no_binary.iter().filter(|x| *x != ":none:").collect();
+    if !no_deps && !(bin_all && nb.is_empty()) {
+        return Err(RipError::Msg(
+            "ERROR: When restricting platform and interpreter constraints using \
+             --python-version, --platform, --abi, or --implementation, either --no-deps must be \
+             set, or --only-binary=:all: must be set and --no-binary must not be set (or must be \
+             set to :none:)."
+                .to_string(),
+        ));
+    }
+    if !dry && target.is_none() {
+        return Err(RipError::Msg(
+            "ERROR: Can not use any platform or abi specific options unless installing via \
+             '--target' or using '--dry-run'"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// PIP_CONFIG_FILE / RIP_CONFIG_FILE 指定的额外配置文件
@@ -189,6 +357,7 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
         jobs,
         mirror: forced,
         mirror_main: sel.main,
+        cache_dir: c.cache_dir.clone(),
         cfg,
     })
 }
@@ -332,26 +501,98 @@ fn got_at(r: &[Result<PathBuf>], i: usize) -> Result<PathBuf> {
 }
 
 /// 读配置、探测解释器、建索引客户端
-fn boot(c: &Cli, ix: &IdxArgs) -> Result<Env> {
+fn boot(c: &Cli, ix: &IdxArgs, src: Option<&Path>, t: &TargetSpec) -> Result<Env> {
     let o = opts_of(c, ix)?;
+    note_global(o.verbose, c);
     let exe = pyenv::find_python(c.python.as_deref())?;
     let info = pyenv::probe(&exe)?;
     let need = c.require_virtualenv || o.cfg.bool_of("global.require-virtualenv").unwrap_or(false);
     if need && !info.in_venv {
         return Err(fail("Could not find an activated virtualenv (required)."));
     }
-    let tags = TagSet::for_interp(&info);
+    let tags = t.tags(&info);
     let menv = MarkerEnv::for_interp(&info);
-    let client = IndexClient::new(ix_config(&o));
-    let cache = Cache::open(o.no_cache);
+    let client = IndexClient::with_cache(
+        ix_config(&o),
+        Cache::open_root(o.no_cache, o.cache_dir.as_deref()),
+    );
+    let cache = client.cache().clone();
     Ok(Env {
         o,
-        info,
+        info: info.clone(),
         tags,
         menv,
         client,
         cache,
+        src: src_dir(&info, src),
     })
+}
+
+/// 全局选项里的 A 组项目：只在给定时才有输出
+fn note_global(verbose: u8, c: &Cli) {
+    if verbose > 0 {
+        for (f, on) in [
+            ("--no-input", c.no_input),
+            ("--no-python-version-warning", c.no_python_version_warning),
+        ] {
+            if on {
+                eprintln!("  {f} accepted (no-op)");
+            }
+        }
+        if c.exists_action.is_some() {
+            eprintln!("  --exists-action accepted (no-op)");
+        }
+    }
+    if let Some(p) = &c.keyring_provider {
+        if p != "auto" && p != "disabled" {
+            warn(&format!(
+                "--keyring-provider {p} is ignored; rip does not use keyring"
+            ));
+        }
+    }
+    if let Some(p) = &c.cert {
+        warn(&format!(
+            "--cert {} is ignored; rip uses the platform trust store",
+            p.display()
+        ));
+    }
+    if let Some(p) = &c.client_cert {
+        warn(&format!(
+            "--client-cert {} is ignored; rip uses the platform trust store",
+            p.display()
+        ));
+    }
+    for v in &c.use_feature {
+        warn(&format!(
+            "--use-feature {v} is ignored; rip has no feature gates"
+        ));
+    }
+    for v in &c.use_deprecated {
+        warn(&format!(
+            "--use-deprecated {v} is ignored; rip implements no deprecated mode"
+        ));
+    }
+}
+
+/// A 组：install/download/wheel 共用的接受项（给定时才有额外输出）
+fn note_common(o: &Opts, a: &CommonArgs) {
+    if o.verbose > 0 {
+        for (f, on) in [
+            ("--no-clean", a.no_clean),
+            ("--check-build-dependencies", a.check_build_dependencies),
+            ("--use-pep517", a.use_pep517),
+        ] {
+            if on {
+                eprintln!("  {f} accepted (no-op)");
+            }
+        }
+    }
+    if a.no_use_pep517 {
+        warn("--no-use-pep517 is ignored; rip always builds through PEP 517");
+    }
+    if !a.global_option.is_empty() {
+        warn("--global-option is ignored; pip has deprecated it in favour of --config-settings");
+    }
 }
 
 /// 进度输出（stderr，-q 抑制）
@@ -617,9 +858,9 @@ fn vcs_slug(g: &GitRef) -> String {
     }
 }
 
-/// 可编辑的 git 源克隆落点：缓存 src/ 下，装完仍指向真实源码（pip 放 venv/src）
+/// 可编辑的 git 源克隆落点：--src，默认 <prefix>/src（pip 同款；放缓存里会被 cache purge 删掉）
 fn vcs_src_dir(e: &Env, g: &GitRef) -> PathBuf {
-    e.cache.dir().join("src").join(vcs_slug(g))
+    e.src.join(vcs_slug(g))
 }
 
 fn parse_name(p: &str) -> Result<Requirement> {
@@ -884,13 +1125,31 @@ fn collect_inputs(
     Ok((roots, locs))
 }
 
+/// --upgrade-strategy：返回是否 eager（默认 only-if-needed）
+fn upgrade_strategy(s: Option<&str>) -> Result<bool> {
+    match s.map(|x| x.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") | Some("only-if-needed") => Ok(false),
+        Some("eager") => Ok(true),
+        Some(other) => Err(RipError::Msg(format!(
+            "ERROR: Invalid value for '--upgrade-strategy': '{other}' (choose from 'only-if-needed', 'eager')"
+        ))),
+    }
+}
+
 /// 本地项目（目录或 sdist）-> wheel，name 只用于打印
-fn build_local(e: &Env, p: &Path, no_iso: bool, name: &str) -> Result<PathBuf> {
+fn build_local(
+    e: &Env,
+    p: &Path,
+    no_iso: bool,
+    name: &str,
+    cs: &[(String, String)],
+) -> Result<PathBuf> {
     eprintln!("  Building wheel for {name} (pyproject.toml)");
     let opts = BuildOpts {
         no_isolation: no_iso,
         quiet: e.o.quiet,
         extra_requires: Vec::new(),
+        config_settings: cs.to_vec(),
     };
     if p.is_dir() {
         let (_g, zip) = zip_dir(p)?;
@@ -901,25 +1160,38 @@ fn build_local(e: &Env, p: &Path, no_iso: bool, name: &str) -> Result<PathBuf> {
 }
 
 /// -e 构建：优先 PEP 660；后端不支持时回退普通 wheel。返回 (wheel, 是否真可编辑)
-fn build_editable(e: &Env, root: &Path, no_iso: bool, name: &str) -> Result<(PathBuf, bool)> {
+fn build_editable(
+    e: &Env,
+    root: &Path,
+    no_iso: bool,
+    name: &str,
+    cs: &[(String, String)],
+) -> Result<(PathBuf, bool)> {
     eprintln!("  Building editable for {name} (pyproject.toml)");
     let opts = BuildOpts {
         no_isolation: no_iso,
         quiet: e.o.quiet,
         extra_requires: Vec::new(),
+        config_settings: cs.to_vec(),
     };
     match sdist::build_editable_ex(root, &e.info, &e.cache.wheel_dir(), &opts) {
         Ok(w) => Ok((w, true)),
         Err(err) if sdist::no_editable(&err) => {
             warn("editable installs are built as regular wheels");
-            Ok((build_local(e, root, no_iso, name)?, false))
+            Ok((build_local(e, root, no_iso, name, cs)?, false))
         }
         Err(err) => Err(err),
     }
 }
 
 /// 下载/构建出 wheel；dry=true 时只打印不落盘
-fn materialize(e: &Env, lnk: &FileLink, dry: bool, no_iso: bool) -> Result<Option<PathBuf>> {
+fn materialize(
+    e: &Env,
+    lnk: &FileLink,
+    dry: bool,
+    no_iso: bool,
+    cs: &[(String, String)],
+) -> Result<Option<PathBuf>> {
     if dry {
         eprintln!("  Downloading {}", size_of(lnk));
         return Ok(None);
@@ -929,7 +1201,7 @@ fn materialize(e: &Env, lnk: &FileLink, dry: bool, no_iso: bool) -> Result<Optio
         let nm = resolver::sdist_parts(&lnk.filename)
             .map(|x| x.0)
             .unwrap_or_else(|| lnk.filename.clone());
-        return Ok(Some(build_local(e, &arc, no_iso, &nm)?));
+        return Ok(Some(build_local(e, &arc, no_iso, &nm, cs)?));
     }
     if e.cache.has_wheel(&lnk.filename) {
         eprintln!("  Using cached {}", lnk.filename);
@@ -944,6 +1216,7 @@ fn build_plans(
     locs: &[Local],
     no_iso: bool,
     dry: bool,
+    cs: &[(String, String)],
 ) -> Result<Vec<Plan>> {
     let mut plans: Vec<Plan> = Vec::new();
     // 先按解析顺序打印，再并行取回远端 wheel；sdist 仍需本地构建，走 materialize
@@ -989,7 +1262,7 @@ fn build_plans(
                     .find(|(a, _)| a.eq_ignore_ascii_case("sha256"))
                     .map(|(_, v)| format!("sha256={v}"));
                 if lnk.is_sdist() || dry {
-                    whl = materialize(e, lnk, dry, no_iso)?;
+                    whl = materialize(e, lnk, dry, no_iso, cs)?;
                 } else {
                     whl = Some(got_at(&got, gi)?);
                     gi += 1;
@@ -1050,7 +1323,7 @@ fn build_plans(
             Local::WheelUrl(lnk) => {
                 let (nm, disp, ver) = whl_nv(&lnk.filename);
                 eprintln!("Collecting {}", lnk.filename);
-                let whl = materialize(e, lnk, dry, no_iso)?;
+                let whl = materialize(e, lnk, dry, no_iso, cs)?;
                 plans.push(Plan {
                     name: nm,
                     display: disp,
@@ -1076,7 +1349,7 @@ fn build_plans(
                     eprintln!("  Building wheel for {nm} (pyproject.toml)");
                     None
                 } else {
-                    Some(build_local(e, p, no_iso, &nm)?)
+                    Some(build_local(e, p, no_iso, &nm, cs)?)
                 };
                 plans.push(Plan {
                     name: metadata::canonicalize_name(&nm),
@@ -1101,7 +1374,7 @@ fn build_plans(
                     eprintln!("  Building wheel for {disp} (pyproject.toml)");
                     None
                 } else {
-                    Some(build_local(e, p, no_iso, &disp)?)
+                    Some(build_local(e, p, no_iso, &disp, cs)?)
                 };
                 let (nm, disp, ver) = match &whl {
                     Some(w) => {
@@ -1136,7 +1409,7 @@ fn build_plans(
                     eprintln!("  Building editable for {disp} (pyproject.toml)");
                     None
                 } else {
-                    Some(build_editable(e, p, no_iso, &disp)?)
+                    Some(build_editable(e, p, no_iso, &disp, cs)?)
                 };
                 let (ok, whl) = match whl {
                     Some((w, ok)) => (ok, Some(w)),
@@ -1205,10 +1478,10 @@ fn build_plans(
                     eprintln!("  Building {kind} for {disp} (pyproject.toml)");
                     (None, false)
                 } else if *ed {
-                    let (w, ok) = build_editable(e, &root, no_iso, &disp)?;
+                    let (w, ok) = build_editable(e, &root, no_iso, &disp, cs)?;
                     (Some(w), ok)
                 } else {
-                    (Some(build_local(e, &root, no_iso, &disp)?), false)
+                    (Some(build_local(e, &root, no_iso, &disp, cs)?), false)
                 };
                 let (nm, disp, ver) = match &whl {
                     Some(w) => {
@@ -1246,8 +1519,10 @@ fn build_plans(
 }
 
 fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
-    let e = boot(c, &a.idx)?;
-    let r = install_run(&e, a);
+    let t = TargetSpec::of_install(&a.tgt);
+    let e = boot(c, &a.idx, a.common.src.as_deref(), &t)?;
+    note_common(&e.o, &a.common);
+    let r = install_run(&e, a, &t);
     if !a.dry_run {
         mark_main(&e.o, r.is_ok());
     }
@@ -1255,19 +1530,36 @@ fn cmd_install(c: &Cli, a: &InstallArgs) -> Result<i32> {
 }
 
 /// install 主体（boot 之后）
-fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
+fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
     // venv 里 user site 不可见，pip 无条件在这里报错（早于"已满足"判定）
     if a.user && e.info.in_venv {
         return Err(fail(
             "Can not perform a '--user' install. User site-packages are not visible in this virtualenv.",
         ));
     }
+    root_action(a.root_user_action.as_deref().unwrap_or("warn"), is_root())?;
     note_jobs(&e.o);
     let tgt = a.target.clone();
     let prefix = a
         .prefix
         .clone()
         .or_else(|| a.root.as_ref().map(|r| root_prefix(r, &e.info.prefix)));
+    let sch = scheme_for(&e.info, tgt.as_deref(), a.user, prefix.as_deref())?;
+    // PEP 668：目标环境不是 venv 且存在 EXTERNALLY-MANAGED 时拒绝系统级安装
+    if !e.info.in_venv
+        && !a.break_system_packages
+        && ext_managed(&e.info, prefix.as_deref(), Some(sch.purelib.as_path())).is_some()
+    {
+        return Err(ext_managed_err());
+    }
+    check_dist(
+        t,
+        a.no_deps,
+        &e.o.only_binary,
+        &e.o.no_binary,
+        tgt.as_deref(),
+        a.dry_run,
+    )?;
     let ipaths = installed_paths(&e.info, tgt.as_deref(), a.user)?;
     let inst = metadata::list_installed(&ipaths)?;
     let (roots, locs) = collect_inputs(&a.packages, &a.requirements, &a.constraints, &a.editables)?;
@@ -1320,6 +1612,8 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
         pending.push(rq);
     }
 
+    let strat = upgrade_strategy(a.upgrade_strategy.as_deref())?;
+    let cs = cs_pairs(&a.config_settings)?;
     let opts = ResolveOptions {
         upgrade: a.upgrade,
         pre: a.pre,
@@ -1327,6 +1621,9 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
         ignore_installed: a.ignore_installed,
         only_binary: e.o.only_binary.clone(),
         no_binary: e.o.no_binary.clone(),
+        prefer_binary: a.common.prefer_binary,
+        eager: strat,
+        ignore_requires_python: a.common.ignore_requires_python,
         quiet: e.o.quiet,
     };
     let resv = make_resolver(e, &inst, opts);
@@ -1334,7 +1631,7 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &pending, err)),
     };
-    let plans = build_plans(e, &dists, &locs, a.no_build_isolation, a.dry_run)?;
+    let plans = build_plans(e, &dists, &locs, a.no_build_isolation, a.dry_run, &cs)?;
 
     if a.dry_run {
         if !plans.is_empty() {
@@ -1356,11 +1653,11 @@ fn install_run(e: &Env, a: &InstallArgs) -> Result<i32> {
     let names: Vec<String> = plans.iter().map(|p| p.display.clone()).collect();
     note(&e.o, &wrap_names("Installing collected packages: ", &names));
 
-    let sch = scheme_for(&e.info, tgt.as_deref(), a.user, prefix.as_deref())?;
     let io = InstallOptions {
         upgrade: a.upgrade,
         force_reinstall: a.force_reinstall,
         ignore_installed: a.ignore_installed,
+        // --compile 是默认行为，只有 --no-compile 才关
         compile: !a.no_compile,
         quiet: e.o.quiet,
         verbose: e.o.verbose,
@@ -1516,37 +1813,21 @@ fn write_report(path: &Path, plans: &[Plan], info: &InterpInfo) -> Result<()> {
 
 // ---------------- download / wheel ----------------
 
-fn ignored_flags(a: &DownloadArgs) -> Vec<&'static str> {
-    let mut v = Vec::new();
-    if a.platform.is_some() {
-        v.push("--platform");
-    }
-    if a.python_version.is_some() {
-        v.push("--python-version");
-    }
-    if a.implementation.is_some() {
-        v.push("--implementation");
-    }
-    if a.abi.is_some() {
-        v.push("--abi");
-    }
-    v
-}
-
 fn cmd_download(c: &Cli, a: &DownloadArgs) -> Result<i32> {
-    let e = boot(c, &a.idx)?;
-    let r = download_run(&e, a);
+    let t = TargetSpec::of_install(&a.tgt);
+    let e = boot(c, &a.idx, a.common.src.as_deref(), &t)?;
+    note_common(&e.o, &a.common);
+    let r = download_run(&e, a, &t);
     mark_main(&e.o, r.is_ok());
     r
 }
 
 /// download 主体（boot 之后）
-fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
+fn download_run(e: &Env, a: &DownloadArgs, t: &TargetSpec) -> Result<i32> {
     note_jobs(&e.o);
-    for f in ignored_flags(a) {
-        warn(&format!(
-            "{f} ignored (cross-platform download is not supported)"
-        ));
+    check_dist(t, a.no_deps, &e.o.only_binary, &e.o.no_binary, None, false)?;
+    if !e.info.in_venv && ext_managed(&e.info, None, None).is_some() {
+        warn("this environment is externally managed (PEP 668); downloading anyway");
     }
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
@@ -1559,6 +1840,9 @@ fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
         ignore_installed: true,
         only_binary: e.o.only_binary.clone(),
         no_binary: e.o.no_binary.clone(),
+        prefer_binary: a.common.prefer_binary,
+        eager: false,
+        ignore_requires_python: a.common.ignore_requires_python,
         quiet: e.o.quiet,
     };
     let resv = make_resolver(e, &inst, opts);
@@ -1610,7 +1894,8 @@ fn download_run(e: &Env, a: &DownloadArgs) -> Result<i32> {
 }
 
 fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
-    let e = boot(c, &a.idx)?;
+    let e = boot(c, &a.idx, a.common.src.as_deref(), &TargetSpec::default())?;
+    note_common(&e.o, &a.common);
     let r = wheel_run(&e, a);
     mark_main(&e.o, r.is_ok());
     r
@@ -1619,6 +1904,10 @@ fn cmd_wheel(c: &Cli, a: &WheelArgs) -> Result<i32> {
 /// wheel 主体（boot 之后）
 fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
     note_jobs(&e.o);
+    let cs = cs_pairs(&a.config_settings)?;
+    if !e.info.in_venv && ext_managed(&e.info, None, None).is_some() {
+        warn("this environment is externally managed (PEP 668); building wheels anyway");
+    }
     std::fs::create_dir_all(&a.wheel_dir)?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
@@ -1629,6 +1918,8 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
         ignore_installed: true,
         only_binary: e.o.only_binary.clone(),
         no_binary: e.o.no_binary.clone(),
+        prefer_binary: a.common.prefer_binary,
+        ignore_requires_python: a.common.ignore_requires_python,
         quiet: e.o.quiet,
         ..Default::default()
     };
@@ -1674,7 +1965,7 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
                 .unwrap_or_default();
             let arc = got_at(&got_s, si)?;
             si += 1;
-            whls.push(build_local(e, &arc, a.no_build_isolation, &nm)?);
+            whls.push(build_local(e, &arc, a.no_build_isolation, &nm, &cs)?);
         } else {
             whls.push(got_at(&got_w, wi)?);
             wi += 1;
@@ -1689,21 +1980,21 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let nm = resolver::sdist_parts(&f).map(|x| x.0).unwrap_or(f);
-                whls.push(build_local(e, p, a.no_build_isolation, &nm)?);
+                whls.push(build_local(e, p, a.no_build_isolation, &nm, &cs)?);
             }
             Local::Dir(p) => {
                 let nm = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                whls.push(build_local(e, p, a.no_build_isolation, &nm)?);
+                whls.push(build_local(e, p, a.no_build_isolation, &nm, &cs)?);
             }
             Local::Edit(p) => {
                 let nm = p
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                let (w, _) = build_editable(e, p, a.no_build_isolation, &nm)?;
+                let (w, _) = build_editable(e, p, a.no_build_isolation, &nm, &cs)?;
                 whls.push(w);
             }
             Local::Git(g, ed) => {
@@ -1719,13 +2010,13 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
                     None => dst.clone(),
                 };
                 whls.push(if *ed {
-                    build_editable(e, &root, a.no_build_isolation, &nm)?.0
+                    build_editable(e, &root, a.no_build_isolation, &nm, &cs)?.0
                 } else {
-                    build_local(e, &root, a.no_build_isolation, &nm)?
+                    build_local(e, &root, a.no_build_isolation, &nm, &cs)?
                 });
             }
             Local::WheelUrl(lnk) => {
-                if let Some(p) = materialize(e, lnk, false, a.no_build_isolation)? {
+                if let Some(p) = materialize(e, lnk, false, a.no_build_isolation, &cs)? {
                     whls.push(p);
                 }
             }
@@ -1748,7 +2039,9 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
 // ---------------- uninstall ----------------
 
 fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
+    root_action(a.root_user_action.as_deref().unwrap_or("warn"), is_root())?;
+    let _ = a.break_system_packages;
     let ipaths = installed_paths(&e.info, None, false)?;
     let mut names: Vec<String> = a.packages.clone();
     for f in &a.requirements {
@@ -1825,7 +2118,7 @@ fn search_paths(a_path: &[PathBuf], info: &InterpInfo, user: bool) -> Result<Vec
 }
 
 fn cmd_freeze(c: &Cli, a: &FreezeArgs) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
     let mut ds = metadata::list_installed(&paths)?;
     if !a.requirements.is_empty() {
@@ -1901,7 +2194,7 @@ fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
     if fmt == ListFormat::Freeze && (a.outdated || a.uptodate) {
         return Err(fail("--format=freeze is not supported with --outdated"));
     }
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
     let mut ds = metadata::list_installed(&paths)?;
     ds.sort_by(|x, y| x.name.cmp(&y.name));
@@ -2017,7 +2310,7 @@ fn cmd_list(c: &Cli, a: &ListArgs) -> Result<i32> {
 }
 
 fn cmd_show(c: &Cli, a: &ShowArgs) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = installed_paths(&e.info, None, false)?;
     let mut miss: Vec<String> = Vec::new();
     let mut found = 0usize;
@@ -2045,7 +2338,7 @@ fn cmd_show(c: &Cli, a: &ShowArgs) -> Result<i32> {
 }
 
 fn cmd_check(c: &Cli) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = installed_paths(&e.info, None, false)?;
     let ds = metadata::list_installed(&paths)?;
     let issues = check_requirements(&ds);
@@ -2076,7 +2369,7 @@ fn marker_keys() -> [&'static str; 11] {
 }
 
 fn cmd_inspect(c: &Cli, a: &InspectArgs) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
+    let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = search_paths(&a.path, &e.info, a.user)?;
     let ds = metadata::list_installed(&paths)?;
     let mut markers = serde_json::Map::new();
@@ -2208,7 +2501,7 @@ fn cmd_config(c: &Cli, a: &ConfigArgs) -> Result<i32> {
 
 fn cmd_cache(c: &Cli, a: &CacheArgs) -> Result<i32> {
     let o = opts_of(c, &IdxArgs::default())?;
-    let cache = Cache::open(o.no_cache);
+    let cache = Cache::open_root(o.no_cache, o.cache_dir.as_deref());
     match &a.cmd {
         CacheCmd::Dir => {
             println!("{}", cache.dir().display());
@@ -2289,7 +2582,7 @@ fn pat_match(pat: &str, s: &str) -> bool {
 fn cmd_index(c: &Cli, a: &IndexArgs) -> Result<i32> {
     match &a.cmd {
         IndexCmd::Versions(v) => {
-            let e = boot(c, &v.idx)?;
+            let e = boot(c, &v.idx, None, &TargetSpec::default())?;
             let resv = make_resolver(
                 &e,
                 &[],
@@ -2474,7 +2767,7 @@ fn cmd_search(c: &Cli, a: &SearchArgs) -> Result<i32> {
 // ---------------- lock ----------------
 
 fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
-    let e = boot(c, &a.idx)?;
+    let e = boot(c, &a.idx, None, &TargetSpec::default())?;
     let ipaths = installed_paths(&e.info, None, false)?;
     let inst = metadata::list_installed(&ipaths)?;
     let (roots, _locs) = collect_inputs(&a.packages, &a.requirements, &[], &[])?;
@@ -2605,9 +2898,13 @@ fn cmd_completion(a: &CompletionArgs) -> Result<i32> {
 }
 
 fn cmd_debug(c: &Cli, a: &DebugArgs) -> Result<i32> {
-    let e = boot(c, &IdxArgs::default())?;
-    // --platform/--python-version/--implementation/--abi 接受并忽略
-    let _ = (&a.platform, &a.python_version, &a.implementation, &a.abi);
+    let t = TargetSpec {
+        plat: a.platform.clone(),
+        py: a.python_version.clone(),
+        imp: a.implementation.clone(),
+        abi: a.abi.clone(),
+    };
+    let e = boot(c, &IdxArgs::default(), None, &t)?;
     println!("rip version: {VER}");
     println!(
         "Python version: {} ({})",

@@ -120,12 +120,22 @@ pub struct IndexClient {
 impl IndexClient {
     pub fn new(cfg: IndexConfig) -> IndexClient {
         let agent = build_agent(&cfg);
-        let cache = Cache::open(cfg.no_cache);
+        let cache = Cache::open_root(cfg.no_cache, None);
+        IndexClient { cfg, agent, cache }
+    }
+
+    /// 复用调用方已解析好的缓存（--cache-dir 生效路径）
+    pub fn with_cache(cfg: IndexConfig, cache: Cache) -> IndexClient {
+        let agent = build_agent(&cfg);
         IndexClient { cfg, agent, cache }
     }
 
     pub fn cfg(&self) -> &IndexConfig {
         &self.cfg
+    }
+
+    pub fn cache(&self) -> &Cache {
+        &self.cache
     }
 
     /// 聚合所有 index，返回该项目的全部候选文件（按 url 去重）
@@ -1181,16 +1191,30 @@ pub struct Cache {
     off: bool,
 }
 
+/// 缓存根目录的环境变量来源：RIP_ 优先于 PIP_
+fn env_cache_dir() -> Option<PathBuf> {
+    for k in ["RIP_CACHE_DIR", "PIP_CACHE_DIR"] {
+        if let Some(v) = std::env::var_os(k) {
+            let p = PathBuf::from(v);
+            if !p.as_os_str().is_empty() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 impl Cache {
     pub fn open(no_cache: bool) -> Cache {
-        let root = std::env::var_os("RIP_CACHE_DIR")
+        Cache::open_root(no_cache, None)
+    }
+
+    /// 缓存根目录：命令行 --cache-dir > RIP_CACHE_DIR > PIP_CACHE_DIR > 默认
+    pub fn open_root(no_cache: bool, dir: Option<&Path>) -> Cache {
+        let root = dir
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
-            .or_else(|| {
-                std::env::var_os("PIP_CACHE_DIR")
-                    .map(PathBuf::from)
-                    .filter(|p| !p.as_os_str().is_empty())
-            })
+            .or_else(env_cache_dir)
             .unwrap_or_else(|| {
                 dirs::cache_dir()
                     .unwrap_or_else(std::env::temp_dir)

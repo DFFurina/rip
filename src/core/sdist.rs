@@ -9,6 +9,42 @@ pub struct BuildOpts {
     pub no_isolation: bool,
     pub quiet: bool,
     pub extra_requires: Vec<String>,
+    /// -C/--config-settings：透传给 PEP 517 后端钩子的 config_settings
+    pub config_settings: Vec<(String, String)>,
+}
+
+/// -C KEY=VALUE 列表 -> (key, value)；缺 "=" 的项报错
+pub fn cs_pairs(v: &[String]) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for s in v {
+        let (k, val) = s.split_once('=').ok_or_else(|| {
+            RipError::msg(format!(
+                "ERROR: Arguments to --config-settings must be of the form KEY=VAL: {s}"
+            ))
+        })?;
+        out.push((k.to_string(), val.to_string()));
+    }
+    Ok(out)
+}
+
+/// config_settings -> JSON；同名键出现多次时值为字符串数组（与 pip 一致）
+pub fn cs_json(cs: &[(String, String)]) -> String {
+    let mut m: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (k, v) in cs {
+        m.entry(k.clone()).or_default().push(v.clone());
+    }
+    let mut obj = serde_json::Map::new();
+    for (k, vs) in m {
+        if vs.len() == 1 {
+            obj.insert(k, serde_json::Value::String(vs[0].clone()));
+        } else {
+            obj.insert(
+                k,
+                serde_json::Value::Array(vs.into_iter().map(serde_json::Value::String).collect()),
+            );
+        }
+    }
+    serde_json::Value::Object(obj).to_string()
 }
 
 pub fn build_wheel(
@@ -26,6 +62,7 @@ pub fn build_wheel(
             no_isolation: false,
             quiet,
             extra_requires: extra_requires.to_vec(),
+            config_settings: Vec::new(),
         },
     )
 }
@@ -162,6 +199,9 @@ fn build_hooks(
     }
     if !bs.requires.is_empty() {
         envs.push(("RIP_BUILD_REQUIRES".into(), bs.requires.join(" ")));
+    }
+    if !opts.config_settings.is_empty() {
+        envs.push(("RIP_CONFIG_SETTINGS".into(), cs_json(&opts.config_settings)));
     }
 
     // 1) 先装 pyproject 声明的构建依赖，后端才 import 得进来
@@ -535,7 +575,7 @@ pub fn find_source_root(dir: &Path) -> Result<PathBuf> {
     Ok(cur)
 }
 
-const DRIVER: &str = r#"import json, os, sys, importlib
+const DRIVER: &str = r#"import json, os, sys, importlib, inspect
 hook = sys.argv[1]
 backend = os.environ.get('RIP_BACKEND', 'setuptools.build_meta:__legacy__')
 outdir = os.environ.get('RIP_OUTDIR')
@@ -556,15 +596,29 @@ try:
 except AttributeError:
     sys.stderr.write('RIPNOHOOK:' + hook + '\n')
     sys.exit(3)
-if hook == 'get_requires_for_build_wheel':
+# -C/--config-settings：按 PEP 517 的规范名 config_settings 传；后端不接受就退回不传
+raw = os.environ.get('RIP_CONFIG_SETTINGS')
+def call(*a):
+    if not raw:
+        return fn(*a)
     try:
-        reqs = fn()
+        ps = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        ps = {}
+    ok = 'config_settings' in ps or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in ps.values())
+    if ok:
+        return fn(*a, config_settings=json.loads(raw))
+    return fn(*a)
+if hook.startswith('get_requires'):
+    try:
+        reqs = call()
     except Exception:
         reqs = []
     sys.stdout.write('RIPWHEEL:' + json.dumps(list(reqs or [])) + '\n')
 else:
     os.makedirs(outdir, exist_ok=True)
-    name = fn(outdir)
+    name = call(outdir)
     sys.stdout.write('RIPWHEEL:' + str(name) + '\n')
 "#;
 
@@ -615,5 +669,29 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("setup.py"), "x").unwrap();
         assert_eq!(find_source_root(d.path()).unwrap(), sub);
+    }
+
+    #[test]
+    fn cs_pair_split() {
+        let v = vec!["k=v".to_string(), "a=b=c".to_string()];
+        assert_eq!(
+            cs_pairs(&v).unwrap(),
+            vec![
+                ("k".to_string(), "v".to_string()),
+                ("a".to_string(), "b=c".to_string())
+            ]
+        );
+        assert!(cs_pairs(&["noeq".to_string()]).is_err());
+    }
+
+    #[test]
+    fn cs_json_dedup() {
+        let cs = vec![
+            ("k".to_string(), "1".to_string()),
+            ("j".to_string(), "x".to_string()),
+            ("k".to_string(), "2".to_string()),
+        ];
+        assert_eq!(cs_json(&cs), r#"{"j":"x","k":["1","2"]}"#);
+        assert_eq!(cs_json(&[]), "{}");
     }
 }
