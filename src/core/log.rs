@@ -127,6 +127,11 @@ fn now_local() -> (i32, u32, u32, u32, u32, u32, u32) {
 /// 非 Windows 没有标准库的本地时区，退化成 UTC
 #[cfg(not(windows))]
 fn now_local() -> (i32, u32, u32, u32, u32, u32, u32) {
+    utc_parts()
+}
+
+/// UTC 当前时刻 -> (年,月,日,时,分,秒,毫秒)。与平台无关，始终参与编译与单测
+fn utc_parts() -> (i32, u32, u32, u32, u32, u32, u32) {
     let d = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
@@ -146,11 +151,10 @@ fn now_local() -> (i32, u32, u32, u32, u32, u32, u32) {
 }
 
 /// 以 1970-01-01 为原点的天数 -> 公历年月日
-#[cfg(not(windows))]
 fn civil_from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as i64;
+    let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
@@ -190,6 +194,19 @@ mod tests {
 
     fn reset() {
         *sink().lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// 日历换算：与平台无关，Windows 上也要跑（CI 的 Linux/macOS 同样执行）
+    #[test]
+    fn civil_date_math() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(19723), (2024, 1, 1));
+        assert_eq!(civil_from_days(20647), (2026, 7, 13));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        let t = utc_parts();
+        assert!((1969..2100).contains(&t.0), "{t:?}");
+        assert!((1..=12).contains(&t.1), "{t:?}");
+        assert!((1..=31).contains(&t.2), "{t:?}");
     }
 
     /// 23 字符时间戳 "YYYY-MM-DD HH:MM:SS,mmm"
