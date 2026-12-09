@@ -128,13 +128,18 @@ pub fn get_password(exe: &Path, service: &str, user: &str) -> Option<String> {
 
 /// 用户名：URL userinfo > RIP_KEYRING_USERNAME > PIP_KEYRING_USERNAME > __token__
 pub fn username_for(url: &str) -> String {
+    username_for_env(url, &|k| std::env::var(k).ok())
+}
+
+/// 同上，但取值来源可替换：单测用本地映射，不依赖进程环境
+pub fn username_for_env(url: &str, get: &dyn Fn(&str) -> Option<String>) -> String {
     if let Ok(u) = url::Url::parse(url) {
         if !u.username().is_empty() {
             return u.username().to_string();
         }
     }
     for k in ["RIP_KEYRING_USERNAME", "PIP_KEYRING_USERNAME"] {
-        if let Ok(v) = std::env::var(k) {
+        if let Some(v) = get(k) {
             if !v.is_empty() {
                 return v;
             }
@@ -305,16 +310,40 @@ mod tests {
 
     #[test]
     fn username_selection() {
-        std::env::remove_var("RIP_KEYRING_USERNAME");
-        std::env::remove_var("PIP_KEYRING_USERNAME");
-        assert_eq!(username_for("https://pypi.org/simple"), "__token__");
-        assert_eq!(username_for("https://token@x.test/simple"), "token");
-        std::env::set_var("PIP_KEYRING_USERNAME", "pipuser");
-        assert_eq!(username_for("https://x.test/simple"), "pipuser");
-        std::env::set_var("RIP_KEYRING_USERNAME", "ripuser");
-        assert_eq!(username_for("https://x.test/simple"), "ripuser");
-        std::env::remove_var("RIP_KEYRING_USERNAME");
-        std::env::remove_var("PIP_KEYRING_USERNAME");
+        let f = |env: &[(&str, &str)], url: &str| {
+            let m: std::collections::HashMap<String, String> = env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            username_for_env(url, &|k: &str| m.get(k).cloned())
+        };
+        assert_eq!(f(&[], "https://pypi.org/simple"), "__token__");
+        assert_eq!(f(&[], "https://token@x.test/simple"), "token");
+        assert_eq!(
+            f(
+                &[("PIP_KEYRING_USERNAME", "pipuser")],
+                "https://x.test/simple"
+            ),
+            "pipuser"
+        );
+        assert_eq!(
+            f(
+                &[
+                    ("PIP_KEYRING_USERNAME", "pipuser"),
+                    ("RIP_KEYRING_USERNAME", "ripuser")
+                ],
+                "https://x.test/simple"
+            ),
+            "ripuser"
+        );
+        // URL userinfo 优先于环境变量
+        assert_eq!(
+            f(
+                &[("RIP_KEYRING_USERNAME", "ripuser")],
+                "https://urluser@x.test/simple"
+            ),
+            "urluser"
+        );
     }
 
     #[test]

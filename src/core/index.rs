@@ -805,6 +805,11 @@ fn build_agent_opt(cfg: &IndexConfig, use_proxy: bool) -> ureq::Agent {
 
 /// 代理优先级：--proxy > RIP_PROXY/PIP_PROXY > HTTPS_PROXY > HTTP_PROXY > ALL_PROXY（大小写都认）
 pub fn env_proxy() -> Option<String> {
+    env_proxy_from(&|k| std::env::var(k).ok())
+}
+
+/// 同上，但取值来源可替换：单测用本地映射，不依赖进程环境（Linux 环境变量区分大小写）
+pub fn env_proxy_from(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     for k in [
         "RIP_PROXY",
         "rip_proxy",
@@ -817,10 +822,10 @@ pub fn env_proxy() -> Option<String> {
         "ALL_PROXY",
         "all_proxy",
     ] {
-        if let Ok(v) = std::env::var(k) {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
+        if let Some(v) = get(k) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
             }
         }
     }
@@ -829,9 +834,14 @@ pub fn env_proxy() -> Option<String> {
 
 /// no_proxy/NO_PROXY 的逗号分隔条目（Windows 上环境变量名不区分大小写，查一次即可）
 pub fn env_no_proxy() -> Vec<String> {
+    env_no_proxy_from(&|k| std::env::var(k).ok())
+}
+
+/// 同上，但取值来源可替换
+pub fn env_no_proxy_from(get: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
     for k in ["no_proxy", "NO_PROXY"] {
-        if let Ok(s) = std::env::var(k) {
+        if let Some(s) = get(k) {
             for e in s.split(',') {
                 let e = e.trim().to_string();
                 if !e.is_empty() && !v.contains(&e) {
@@ -2077,51 +2087,59 @@ mod tests {
         assert!(!proxy_bypass(&np("example.com"), "not a url"));
     }
 
-    /// 代理环境变量优先级与大小写
+    /// 代理环境变量优先级与大小写：用本地映射，不读写进程环境
+    /// （进程环境是全局的，并行测试会互相干扰；Linux 的变量名还区分大小写）
     #[test]
     fn proxy_env_priority() {
-        static LOCK: Mutex<()> = Mutex::new(());
-        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let keys = [
-            "RIP_PROXY",
-            "rip_proxy",
-            "PIP_PROXY",
-            "pip_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "no_proxy",
-            "NO_PROXY",
-        ];
-        let old: Vec<(&str, Option<String>)> =
-            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
-        for k in keys {
-            std::env::remove_var(k);
-        }
-        assert_eq!(env_proxy(), None);
-        std::env::set_var("ALL_PROXY", "http://all:1");
-        assert_eq!(env_proxy().as_deref(), Some("http://all:1"));
-        std::env::set_var("HTTP_PROXY", "http://http:2");
-        assert_eq!(env_proxy().as_deref(), Some("http://http:2"));
-        std::env::set_var("HTTPS_PROXY", "http://https:3");
-        assert_eq!(env_proxy().as_deref(), Some("http://https:3"));
-        std::env::set_var("PIP_PROXY", "http://pip:4");
-        assert_eq!(env_proxy().as_deref(), Some("http://pip:4"));
-        std::env::set_var("RIP_PROXY", "http://rip:5");
-        assert_eq!(env_proxy().as_deref(), Some("http://rip:5"));
+        let f = |pairs: &[(&str, &str)]| {
+            let m: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            env_proxy_from(&|k: &str| m.get(k).cloned())
+        };
+        let np = |pairs: &[(&str, &str)]| {
+            let m: std::collections::HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            env_no_proxy_from(&|k: &str| m.get(k).cloned())
+        };
+        assert_eq!(f(&[]), None);
+        assert_eq!(f(&[("ALL_PROXY", "  ")]), None);
+        assert_eq!(
+            f(&[("ALL_PROXY", "http://all:1")]).as_deref(),
+            Some("http://all:1")
+        );
+        // 高优先级覆盖低优先级
+        assert_eq!(
+            f(&[("ALL_PROXY", "a"), ("HTTP_PROXY", "http://http:2")]).as_deref(),
+            Some("http://http:2")
+        );
+        assert_eq!(
+            f(&[("HTTP_PROXY", "a"), ("HTTPS_PROXY", "http://https:3")]).as_deref(),
+            Some("http://https:3")
+        );
+        assert_eq!(
+            f(&[("HTTPS_PROXY", "a"), ("PIP_PROXY", "http://pip:4")]).as_deref(),
+            Some("http://pip:4")
+        );
+        assert_eq!(
+            f(&[("PIP_PROXY", "a"), ("RIP_PROXY", "http://rip:5")]).as_deref(),
+            Some("http://rip:5")
+        );
         // 小写形式同样认
-        std::env::set_var("rip_proxy", "http://lower:6");
-        assert_eq!(env_proxy().as_deref(), Some("http://lower:6"));
-        std::env::set_var("no_proxy", "a.com, b.com");
-        assert_eq!(env_no_proxy(), np("a.com,b.com"));
-        for (k, v) in old {
-            match v {
-                Some(x) => std::env::set_var(k, x),
-                None => std::env::remove_var(k),
-            }
-        }
+        assert_eq!(
+            f(&[("rip_proxy", "http://lower:6")]).as_deref(),
+            Some("http://lower:6")
+        );
+        assert_eq!(
+            np(&[("no_proxy", "a.com, b.com")]),
+            vec!["a.com".to_string(), "b.com".to_string()]
+        );
+        assert_eq!(
+            np(&[("no_proxy", "a.com"), ("NO_PROXY", "a.com,b.com")]),
+            vec!["a.com".to_string(), "b.com".to_string()]
+        );
     }
 }
