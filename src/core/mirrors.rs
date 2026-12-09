@@ -1,5 +1,6 @@
 // 多镜像源管理：命名源、优先级、测速、按优先级/延迟排序、故障转移
 use crate::core::error::{Result, RipError};
+use crate::diagwarn;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -370,7 +371,7 @@ impl MirrorStore {
             Ok(t) => t,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("WARNING: read {}: {e}", p.display());
+                    diagwarn!("WARNING: read {}: {e}", p.display());
                 }
                 return Self::builtin();
             }
@@ -381,7 +382,7 @@ impl MirrorStore {
                 st
             }
             Err(e) => {
-                eprintln!("WARNING: parse {}: {e}", p.display());
+                diagwarn!("WARNING: parse {}: {e}", p.display());
                 Self::builtin()
             }
         }

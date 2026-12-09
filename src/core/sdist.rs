@@ -1,6 +1,7 @@
 // sdist 构建：解包 + PEP 517 隔离构建 wheel
 use crate::core::error::{Result, RipError};
 use crate::core::pyenv::InterpInfo;
+use crate::diagln;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,7 +98,7 @@ pub fn build_wheel_ex(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        eprintln!("  Built wheel: {n}");
+        diagln!("  Built wheel: {n}");
     }
     Ok(whl)
 }
@@ -126,7 +127,7 @@ pub fn build_editable_ex(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                eprintln!("  Built editable wheel: {n}");
+                diagln!("  Built editable wheel: {n}");
             }
             Ok(whl)
         }
@@ -261,7 +262,7 @@ fn install_into(py: &str, deps: &[String], opts: &BuildOpts) -> Result<()> {
         return Ok(());
     }
     if !opts.quiet {
-        eprintln!("  Installing build dependencies: {}", deps.join(", "));
+        diagln!("  Installing build dependencies: {}", deps.join(", "));
     }
     let mut args = vec![
         "-m",
@@ -330,7 +331,7 @@ fn make_build_env(
         .map_err(RipError::Io)?;
     let path = dir.path().to_path_buf();
     if !opts.quiet {
-        eprintln!("  Creating isolated build environment");
+        diagln!("  Creating isolated build environment");
     }
     let out = Command::new(&info.executable)
         .args(["-m", "venv"])

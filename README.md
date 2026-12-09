@@ -10,7 +10,7 @@
 
 `rip` reimplements pip in Rust and keeps the interface identical on purpose: same subcommand names, same option names, same `ERROR:` message shape, same environment variables. The PyPI distribution is `rip-pip` (the name `rip` is taken on PyPI), the Python package is `rip_cli`, and `python -m rip_cli` works the same way `python -m pip` does.
 
-Current version: **0.2.0**; release notes live in [CHANGELOG.md](CHANGELOG.md).
+Current version: **0.4.0**; release notes live in [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 
@@ -169,7 +169,7 @@ RIP_JOBS=4 RIP_MIRROR=ustc rip install requests
 | `pip list` | `rip list` | ✅ |
 | `pip show` | `rip show` | ✅ |
 | `pip freeze` | `rip freeze` | ✅ |
-| `pip check` | `rip check` | ⚠️ |
+| `pip check` | `rip check` | ✅ |
 | `pip inspect` | `rip inspect` | ✅ |
 | `pip download` | `rip download` | ✅ |
 | `pip wheel` | `rip wheel` | ⚠️ |
@@ -177,7 +177,7 @@ RIP_JOBS=4 RIP_MIRROR=ustc rip install requests
 | `pip index versions` | `rip index versions` | ✅ |
 | `pip cache` | `rip cache` | ⚠️ |
 | `pip config` | `rip config` | ⚠️ |
-| `pip debug` | `rip debug` | ⚠️ |
+| `pip debug` | `rip debug` | ✅ |
 | `pip completion` | `rip completion` | ⚠️ |
 | `pip help` | `rip help` | ✅ |
 | `pip search` | `rip search` | ➖ |
@@ -196,6 +196,8 @@ Per-option status for the full command surface, the global options, the `install
 
 ## Known limitations
 
+- `--log <path>` timestamps every diagnostic line it writes; the file carries the stderr diagnostics and errors (each command logs a start and an exit-status line) but not the stdout tables that `list`/`freeze`/`inspect` print, and the timestamp separator is a space where pip 24.2 writes `T`.
+- `index versions` keeps at most the newest 40 candidates per package, so a package with a long release history lists fewer versions than pip reports.
 - `search` talks to the XML-RPC search API, which PyPI disabled; it only works against indexes that still serve it.
 - `lock` writes a single-environment `pylock.toml`: only the file actually selected for the current interpreter is recorded, so no extra sdist entry for a version that also has wheels. Keys are written in PEP 751 order.
 - `inspect` matches pip's field surface (`metadata` / `metadata_location` / `installer` / `requested` / `direct_url` plus the eleven `environment` markers). Two differences remain: JSON object keys are emitted in sorted order rather than pip's insertion order, and a legacy editable install without a `direct_url.json` gets no synthesised `direct_url` entry. The top-level `metadata_version` pip 24.2 does not emit is not emitted either; it lives in `metadata.metadata_version`.

@@ -2,6 +2,23 @@
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/)。
 
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- `--log <path>`：以追加方式写 verbose 日志（新增 `src/core/log.rs` 全局 sink），每行 `<YYYY-MM-DD HH:MM:SS,mmm> <LEVEL> <message>`（本地时区）。core 的诊断 `eprintln!` 改走 `diagln!`/`diagwarn!`（照原样打 stderr + 落盘），子命令启动写 `Starting rip <ver> (<命令行参数>)`、结束写 `rip exit status <rc>`，`ERROR:` 行以 `ERROR` 级别落盘；文件打不开时输出 `ERROR: cannot open log file <path>: <原因>` 并退出 1。没给 `--log` 时控制台输出逐字节不变（11 组命令与改造前比 stdout+stderr 哈希与退出码全部相同）。
+- `--proxy` 环境变量回退：`--proxy` > `RIP_PROXY`/`PIP_PROXY` > `HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY` > 配置文件，每个名字的大写与小写写法都认；新增 `no_proxy`/`NO_PROXY` 豁免（`*`、前导点、带端口、按标签边界的域名后缀匹配），命中的请求改用第二个无代理 agent。
+- `rip index versions` 支持 `--platform`/`--python-version`/`--implementation`/`--abi`，与 download/install/wheel 共用同一套目标 tag 构造（列的是该目标平台可用的版本）。
+- `--debug` 在命令失败时于 `ERROR: ...` 之后再补一行 `DEBUG: <RipError 变体名> at <出错位置简述>`（URL / 待解析包名列表 / wheel 文件名 / 落盘路径），stderr 与 `--log` 文件各一份；`--debug` 同时等价于至少 `-v`（打引导行）。
+- `rip debug -v` 按 `pip debug --verbose` 的格式列出全部兼容 tag（`Compatible tags: N` + 每行一个）；本机 cp312/win_amd64 为 42 条，与 pip 24.2 同数同序。
+
+### Fixed
+
+- `check` 此前跳过所有带 marker 的 `Requires-Dist`，且两行问题的先后与 pip 相反：现在 marker 按当前解释器求值（`extra == ...` 的条目自然为假），先报缺失依赖再报版本冲突，输出与 `pip check` 逐行一致。
+- `--platform` 的架构名解析此前取最后一个 `_` 段，`manylinux2014_x86_64` 会被切成 `64`：改为按 `manylinux`/`musllinux`/`linux` 前缀剥掉档位后整体取。
+- `pep425` 补上 `cp<mm>-none-any` 一档，Windows cp312 的兼容 tag 由 41 条变为 42 条，与 pip 完全一致。
+- `docs/COMPAT.md` 把 `--log` 的 ❌ 与 `--proxy`/`--debug`/`index versions`/`debug`/`check` 的 ⚠️ 改为 ✅，并写清行为与剩余差异。
+
 ## [0.4.0] - 2026-12-09
 
 ### Added
@@ -113,3 +130,4 @@
 [0.2.0]: https://github.com/DFFurina/rip/releases/tag/v0.2.0
 [0.3.0]: https://github.com/DFFurina/rip/releases/tag/v0.3.0
 [0.4.0]: https://github.com/DFFurina/rip/releases/tag/v0.4.0
+[0.5.0]: https://github.com/DFFurina/rip/releases/tag/v0.5.0

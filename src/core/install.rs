@@ -1,10 +1,12 @@
 // wheel 安装 / 卸载 / freeze / check / show 与表格输出
 use crate::core::error::{Result, RipError};
+use crate::core::log;
 use crate::core::metadata::{self, InstalledDist};
 use crate::core::pep425::TagSet;
 use crate::core::pep440::Version;
-use crate::core::pep508::Requirement;
+use crate::core::pep508::{MarkerEnv, Requirement};
 use crate::core::pyenv::InterpInfo;
+use crate::{diagln, diagwarn};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -110,7 +112,7 @@ pub fn root_action(action: &str, root: bool) -> Result<()> {
     match action {
         "warn" => {
             if root {
-                eprintln!("WARNING: {ROOT_MSG}");
+                diagwarn!("WARNING: {ROOT_MSG}");
             }
         }
         "ignore" => {}
@@ -644,12 +646,12 @@ impl<'a> Installer<'a> {
             return;
         }
         for n in names {
-            eprintln!(
+            diagwarn!(
                 "WARNING: The script {n} is installed in '{}' which is not on PATH.",
                 d.display()
             );
         }
-        eprintln!(
+        diagln!(
             "  Consider adding this directory to PATH or, if you prefer to suppress this warning, use --no-warn-script-location."
         );
     }
@@ -666,6 +668,7 @@ impl<'a> Installer<'a> {
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
+        log::set_ctx(format!("wheel {fname}"));
         let mut zip = zip::ZipArchive::new(File::open(wheel)?)?;
         // 定位 dist-info
         let mut di = String::new();
@@ -761,7 +764,7 @@ impl<'a> Installer<'a> {
         let mut names: Vec<String> = Vec::new();
         if !self.opts.dry_run {
             if self.opts.verbose > 0 && !self.opts.quiet {
-                eprintln!("  Unpacking {fname}");
+                diagln!("  Unpacking {fname}");
             }
             for (i, dst, is_script, abs) in plan {
                 let mut buf = Vec::new();
@@ -769,6 +772,7 @@ impl<'a> Installer<'a> {
                     let mut f = zip.by_index(i)?;
                     f.read_to_end(&mut buf)?;
                 }
+                log::set_ctx(format!("path {}", dst.display()));
                 if is_script {
                     let made = self.put_script(&dst, &buf)?;
                     scripts.extend(made.iter().cloned());
@@ -1113,12 +1117,14 @@ fn normcase(p: &std::path::Path) -> String {
 }
 
 /// 返回 broken 依赖描述行（空 = 没问题）
-pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
+pub fn check_requirements(dists: &[InstalledDist], env: &MarkerEnv) -> Vec<String> {
     let mut idx: HashMap<String, &InstalledDist> = HashMap::with_capacity(dists.len());
     for d in dists {
         idx.insert(metadata::canonicalize_name(&d.display_name), d);
     }
-    let mut out = Vec::new();
+    // pip 的 cmd_check：先把所有「没装」的报完，再报版本冲突
+    let mut miss = Vec::new();
+    let mut conflict = Vec::new();
     for d in dists {
         let me = metadata::canonicalize_name(&d.display_name);
         for r in &d.metadata.requires_dist {
@@ -1126,16 +1132,18 @@ pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
                 Ok(x) => x,
                 Err(_) => continue,
             };
-            // marker 求值需要解释器信息，这里一律跳过
-            if req.marker.is_some() {
-                continue;
+            // marker 按当前环境求值，extra 守卫的条目自然为假
+            if let Some(m) = &req.marker {
+                if !m.evaluate(env) {
+                    continue;
+                }
             }
             let dep = metadata::canonicalize_name(&req.name);
             if dep == me {
                 continue;
             }
             match idx.get(&dep) {
-                None => out.push(format!(
+                None => miss.push(format!(
                     "{} {} requires {}, which is not installed.",
                     d.display_name, d.version, req.name
                 )),
@@ -1148,7 +1156,7 @@ pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
                         Err(_) => continue,
                     };
                     if !req.specifier.contains(&v) {
-                        out.push(format!(
+                        conflict.push(format!(
                             "{} {} has requirement {}{}, but you have {} {}.",
                             d.display_name,
                             d.version,
@@ -1162,7 +1170,8 @@ pub fn check_requirements(dists: &[InstalledDist]) -> Vec<String> {
             }
         }
     }
-    out
+    miss.extend(conflict);
+    miss
 }
 
 /// `rip show` 的正文
@@ -1730,6 +1739,7 @@ mod tests {
 
     #[test]
     fn check_reports_missing_and_version() {
+        let env = MarkerEnv::from_pairs(&[("python_version", "3.12"), ("extra", "")]);
         let dists = vec![
             dist(
                 "alpha",
@@ -1738,16 +1748,27 @@ mod tests {
             ),
             dist("beta", "1.0", &[]),
         ];
-        let out = check_requirements(&dists);
+        // 与 pip 一致：先报没装的，再报版本冲突
+        let out = check_requirements(&dists, &env);
         assert_eq!(
             out,
             vec![
-                "alpha 1.0 has requirement beta>=2, but you have beta 1.0.",
                 "alpha 1.0 requires gamma, which is not installed.",
+                "alpha 1.0 has requirement beta>=2, but you have beta 1.0.",
             ]
         );
         let dists = vec![dist("alpha", "1.0", &["beta>=2"]), dist("beta", "2.5", &[])];
-        assert!(check_requirements(&dists).is_empty());
+        assert!(check_requirements(&dists, &env).is_empty());
+        // 非 extra 的 marker 会被求值：命中就照报
+        let dists = vec![dist(
+            "alpha",
+            "1.0",
+            &["gamma; python_version>='3'", "epsilon; extra=='build'"],
+        )];
+        assert_eq!(
+            check_requirements(&dists, &env),
+            vec!["alpha 1.0 requires gamma, which is not installed."]
+        );
     }
 
     #[test]

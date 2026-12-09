@@ -79,6 +79,10 @@ impl TagSet {
                     n -= 1;
                 }
             }
+            // 纯解释器档：pip 的平台列表尾随 any，这里也补一份
+            if info.major >= 3 {
+                ranked.push(Tag::new(&format!("cp{mm}"), "none", "any"));
+            }
         }
 
         // py 系列：本平台各档 + any
@@ -451,5 +455,20 @@ mod tests {
         assert_eq!(format!("{t}"), t.as_str());
         assert!(Tag::parse("cp312-win_amd64").is_err());
         assert!(Tag::parse("a-b-c-d").is_err());
+    }
+
+    /// 与 pip debug --verbose 同档位：cp 14 + py 28 = 42 条
+    #[test]
+    fn win_tag_count_matches_pip() {
+        let ts = TagSet::for_interp(&win());
+        let all: Vec<String> = ts.ranked().iter().map(|t| t.as_str()).collect();
+        assert_eq!(all.len(), 42, "{all:?}");
+        assert_eq!(all.iter().filter(|t| t.starts_with("cp")).count(), 14);
+        assert_eq!(all.iter().filter(|t| t.starts_with("py")).count(), 28);
+        assert_eq!(all[0], "cp312-cp312-win_amd64");
+        assert_eq!(all[13], "cp312-none-any");
+        assert_eq!(all[14], "py312-none-win_amd64");
+        assert_eq!(all[41], "py30-none-any");
+        assert!(ts.supports(&Tag::new("cp312", "none", "any")));
     }
 }

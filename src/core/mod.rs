@@ -5,6 +5,7 @@ pub mod index;
 pub mod install;
 pub mod keyring;
 pub mod lock;
+pub mod log;
 pub mod metadata;
 pub mod mirrors;
 pub mod pep425;

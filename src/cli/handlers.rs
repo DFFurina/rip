@@ -14,6 +14,7 @@ use crate::core::install::{
 };
 use crate::core::keyring;
 use crate::core::lock;
+use crate::core::log;
 use crate::core::metadata::{self, InstalledDist};
 use crate::core::mirrors::{self, Mirror, MirrorSpeed, MirrorStore};
 use crate::core::pep425::TagSet;
@@ -24,6 +25,7 @@ use crate::core::resolver::{self, ResolveOptions, ResolvedDist, Resolver};
 use crate::core::sdist::{self, cs_pairs, BuildOpts};
 use crate::core::tls::TlsOptions;
 use crate::core::vcs::{self, GitRef};
+use crate::{diagln, diagwarn};
 use clap::CommandFactory;
 use std::collections::HashMap;
 use std::io::Write as _;
@@ -183,10 +185,23 @@ fn set_plat(f: &mut InterpInfo, p: &str) {
     // linux 系：manylinux/linux_<arch>；musllinux 等未知形态退化成 linux_<arch>
     f.os_name = "posix".to_string();
     f.sys_platform = "linux".to_string();
-    let arch = s.rsplit('_').next().unwrap_or("x86_64").to_string();
+    let arch = plat_arch(&s);
     f.machine = arch.clone();
     f.platform = format!("linux-{}", arch.replace('_', "-"));
     f.glibc = glibc_of(&s);
+}
+
+/// linux 平台名 -> 架构名；x86_64 这类架构名自己带下划线，不能按最后一段切
+fn plat_arch(s: &str) -> String {
+    for p in ["manylinux", "musllinux", "linux"] {
+        if let Some(rest) = s.strip_prefix(p) {
+            let a = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '_');
+            if !a.is_empty() {
+                return a.to_string();
+            }
+        }
+    }
+    s.rsplit('_').next().unwrap_or("x86_64").to_string()
 }
 
 /// manylinux 标签 -> glibc 版本
@@ -334,7 +349,18 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
     }
     let only_binary = split_ctrl(&ix.only_binary);
     let no_binary = split_ctrl(&ix.no_binary);
-    let proxy = c.proxy.clone().or_else(|| g("global.proxy"));
+    // --proxy > RIP_PROXY/PIP_PROXY > HTTPS_PROXY > HTTP_PROXY > ALL_PROXY > 配置文件
+    let proxy = c
+        .proxy
+        .clone()
+        .or_else(|| {
+            if c.isolated {
+                None
+            } else {
+                crate::core::index::env_proxy()
+            }
+        })
+        .or_else(|| g("global.proxy"));
     let no_cache = c.no_cache_dir || cfg.bool_of("global.no-cache-dir").unwrap_or(false);
     // -j/--jobs > RIP_JOBS > 默认；--single-thread 等价 --jobs 1
     let env_jobs = if c.isolated {
@@ -361,7 +387,8 @@ fn opts_of(c: &Cli, ix: &IdxArgs) -> Result<Opts> {
         proxy,
         no_cache,
         quiet: c.quiet > 0,
-        verbose: c.verbose,
+        // --debug 与 -v 同级：至少打一级引导行
+        verbose: if c.debug { c.verbose.max(1) } else { c.verbose },
         jobs,
         cert: c.cert.clone(),
         client_cert: c.client_cert.clone(),
@@ -485,6 +512,11 @@ fn ix_config(o: &Opts) -> IndexConfig {
         quiet: o.quiet,
         user_agent: format!("rip/{VER}"),
         proxy: o.proxy.clone(),
+        no_proxy: if o.proxy.is_some() {
+            crate::core::index::env_no_proxy()
+        } else {
+            Vec::new()
+        },
         jobs: o.jobs,
         // --cert/--client-cert 交给 TLS 后端；trusted_hosts 由 index 层合并
         tls: TlsOptions {
@@ -501,9 +533,9 @@ fn note_jobs(o: &Opts) {
         return;
     }
     if o.jobs <= 1 {
-        eprintln!("  Using single-threaded downloads");
+        diagln!("  Using single-threaded downloads");
     } else {
-        eprintln!("  Using {} parallel downloads", o.jobs);
+        diagln!("  Using {} parallel downloads", o.jobs);
     }
 }
 
@@ -567,11 +599,11 @@ fn note_global(verbose: u8, c: &Cli) {
             ("--no-python-version-warning", c.no_python_version_warning),
         ] {
             if on {
-                eprintln!("  {f} accepted (no-op)");
+                diagln!("  {f} accepted (no-op)");
             }
         }
         if c.exists_action.is_some() {
-            eprintln!("  --exists-action accepted (no-op)");
+            diagln!("  --exists-action accepted (no-op)");
         }
     }
     for v in &c.use_feature {
@@ -595,7 +627,7 @@ fn note_common(o: &Opts, a: &CommonArgs) {
             ("--use-pep517", a.use_pep517),
         ] {
             if on {
-                eprintln!("  {f} accepted (no-op)");
+                diagln!("  {f} accepted (no-op)");
             }
         }
     }
@@ -610,12 +642,12 @@ fn note_common(o: &Opts, a: &CommonArgs) {
 /// 进度输出（stderr，-q 抑制）
 fn note(o: &Opts, s: &str) {
     if !o.quiet {
-        eprintln!("{s}");
+        diagln!("{s}");
     }
 }
 
 fn warn(s: &str) {
-    eprintln!("WARNING: {s}");
+    diagwarn!("WARNING: {s}");
 }
 
 /// 把本次主源的实际结果写回 mirrors.json（只记成败，不动测速值；显式 URL 主源不记）
@@ -1012,6 +1044,21 @@ fn make_resolver<'a>(e: &'a Env, inst: &[InstalledDist], opts: ResolveOptions) -
     }
 }
 
+/// 解析用的出错上下文：待解析的包名列表
+fn set_req_ctx(rs: &[Requirement]) {
+    let names: Vec<&str> = rs
+        .iter()
+        .map(|r| {
+            if r.name.is_empty() {
+                r.canonical_name.as_str()
+            } else {
+                r.name.as_str()
+            }
+        })
+        .collect();
+    log::set_ctx(format!("requirements [{}]", names.join(" ")));
+}
+
 /// 解析失败时，把「完全没有候选」的包按 pip 的两行错误报出来
 fn resolve_fail(resv: &Resolver<'_>, pending: &[Requirement], err: RipError) -> RipError {
     // 网络/索引类错误直接透传，别再包装成"找不到版本"
@@ -1180,7 +1227,7 @@ fn build_local(
     name: &str,
     cs: &[(String, String)],
 ) -> Result<PathBuf> {
-    eprintln!("  Building wheel for {name} (pyproject.toml)");
+    diagln!("  Building wheel for {name} (pyproject.toml)");
     let opts = BuildOpts {
         no_isolation: no_iso,
         quiet: e.o.quiet,
@@ -1203,7 +1250,7 @@ fn build_editable(
     name: &str,
     cs: &[(String, String)],
 ) -> Result<(PathBuf, bool)> {
-    eprintln!("  Building editable for {name} (pyproject.toml)");
+    diagln!("  Building editable for {name} (pyproject.toml)");
     let opts = BuildOpts {
         no_isolation: no_iso,
         quiet: e.o.quiet,
@@ -1229,7 +1276,7 @@ fn materialize(
     cs: &[(String, String)],
 ) -> Result<Option<PathBuf>> {
     if dry {
-        eprintln!("  Downloading {}", size_of(lnk));
+        diagln!("  Downloading {}", size_of(lnk));
         return Ok(None);
     }
     if lnk.is_sdist() {
@@ -1240,7 +1287,7 @@ fn materialize(
         return Ok(Some(build_local(e, &arc, no_iso, &nm, cs)?));
     }
     if e.cache.has_wheel(&lnk.filename) {
-        eprintln!("  Using cached {}", lnk.filename);
+        diagln!("  Using cached {}", lnk.filename);
     }
     Ok(Some(e.client.download(lnk, &e.cache.wheel_dir())?))
 }
@@ -1270,12 +1317,13 @@ fn build_plans(
             }
             continue;
         }
-        eprintln!("Collecting {}", rd.display_name);
+        log::set_ctx(format!("package {}", rd.display_name));
+        diagln!("Collecting {}", rd.display_name);
         if rd.local_path.is_none() && !dry {
             if let Some(lnk) = &rd.link {
                 if !lnk.is_sdist() {
                     if e.cache.has_wheel(&lnk.filename) {
-                        eprintln!("  Using cached {}", lnk.filename);
+                        diagln!("  Using cached {}", lnk.filename);
                     }
                     wl.push(lnk.clone());
                 }
@@ -1337,7 +1385,7 @@ fn build_plans(
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
                 let (nm, disp, ver) = whl_nv(&fname);
-                eprintln!("Processing {}", p.display());
+                diagln!("Processing {}", p.display());
                 if !wheel_ok(&e.tags, &fname) {
                     return Err(RipError::msg(format!(
                         "ERROR: {fname} is not a supported wheel on this platform."
@@ -1358,7 +1406,8 @@ fn build_plans(
             }
             Local::WheelUrl(lnk) => {
                 let (nm, disp, ver) = whl_nv(&lnk.filename);
-                eprintln!("Collecting {}", lnk.filename);
+                log::set_ctx(format!("wheel {}", lnk.filename));
+                diagln!("Collecting {}", lnk.filename);
                 let whl = materialize(e, lnk, dry, no_iso, cs)?;
                 plans.push(Plan {
                     name: nm,
@@ -1380,9 +1429,9 @@ fn build_plans(
                     .unwrap_or_default();
                 let (nm, ver) =
                     resolver::sdist_parts(&fname).unwrap_or_else(|| (fname.clone(), String::new()));
-                eprintln!("Processing {}", p.display());
+                diagln!("Processing {}", p.display());
                 let whl = if dry {
-                    eprintln!("  Building wheel for {nm} (pyproject.toml)");
+                    diagln!("  Building wheel for {nm} (pyproject.toml)");
                     None
                 } else {
                     Some(build_local(e, p, no_iso, &nm, cs)?)
@@ -1405,9 +1454,9 @@ fn build_plans(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                eprintln!("Processing {}", p.display());
+                diagln!("Processing {}", p.display());
                 let whl = if dry {
-                    eprintln!("  Building wheel for {disp} (pyproject.toml)");
+                    diagln!("  Building wheel for {disp} (pyproject.toml)");
                     None
                 } else {
                     Some(build_local(e, p, no_iso, &disp, cs)?)
@@ -1440,9 +1489,9 @@ fn build_plans(
                     .file_name()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default();
-                eprintln!("Processing {}", p.display());
+                diagln!("Processing {}", p.display());
                 let whl = if dry {
-                    eprintln!("  Building editable for {disp} (pyproject.toml)");
+                    diagln!("  Building editable for {disp} (pyproject.toml)");
                     None
                 } else {
                     Some(build_editable(e, p, no_iso, &disp, cs)?)
@@ -1481,7 +1530,8 @@ fn build_plans(
             }
             Local::Git(g, ed) => {
                 let disp = g.egg.clone().unwrap_or_else(|| vcs_slug(g));
-                eprintln!("Collecting {disp}");
+                log::set_ctx(format!("vcs {disp}"));
+                diagln!("Collecting {disp}");
                 // 可编辑的克隆要留下给解释器指路，普通安装用完即弃
                 let tmp = if *ed {
                     None
@@ -1511,7 +1561,7 @@ fn build_plans(
                 }
                 let (whl, ed_ok) = if dry {
                     let kind = if *ed { "editable" } else { "wheel" };
-                    eprintln!("  Building {kind} for {disp} (pyproject.toml)");
+                    diagln!("  Building {kind} for {disp} (pyproject.toml)");
                     (None, false)
                 } else if *ed {
                     let (w, ok) = build_editable(e, &root, no_iso, &disp, cs)?;
@@ -1649,6 +1699,7 @@ fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
         quiet: e.o.quiet,
     };
     let resv = make_resolver(e, &inst, opts);
+    set_req_ctx(&pending);
     let dists = match resv.resolve(&pending) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &pending, err)),
@@ -1661,7 +1712,7 @@ fn install_run(e: &Env, a: &InstallArgs, t: &TargetSpec) -> Result<i32> {
                 .iter()
                 .map(|p| format!("{}-{}", p.display, p.version))
                 .collect();
-            eprintln!("Would install {}", names.join(" "));
+            diagln!("Would install {}", names.join(" "));
         }
         if let Some(rp) = &a.report {
             write_report(rp, &plans, e)?;
@@ -1938,6 +1989,7 @@ fn download_run(e: &Env, a: &DownloadArgs, t: &TargetSpec) -> Result<i32> {
         quiet: e.o.quiet,
     };
     let resv = make_resolver(e, &inst, opts);
+    set_req_ctx(&roots);
     let dists = match resv.resolve(&roots) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
@@ -1946,10 +1998,11 @@ fn download_run(e: &Env, a: &DownloadArgs, t: &TargetSpec) -> Result<i32> {
     // 先按解析顺序打印，再并行取回
     let mut ls: Vec<FileLink> = Vec::new();
     for rd in &dists {
-        eprintln!("Collecting {}", rd.display_name);
+        log::set_ctx(format!("package {}", rd.display_name));
+        diagln!("Collecting {}", rd.display_name);
         if let Some(lnk) = &rd.link {
             if e.cache.has_wheel(&lnk.filename) {
-                eprintln!("  Using cached {}", lnk.filename);
+                diagln!("  Using cached {}", lnk.filename);
             }
             ls.push(lnk.clone());
         }
@@ -2025,6 +2078,7 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
         ..Default::default()
     };
     let resv = make_resolver(e, &inst, opts);
+    set_req_ctx(&roots);
     let dists = match resv.resolve(&roots) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
@@ -2034,14 +2088,15 @@ fn wheel_run(e: &Env, a: &WheelArgs) -> Result<i32> {
     let mut wl: Vec<FileLink> = Vec::new();
     let mut sl: Vec<FileLink> = Vec::new();
     for rd in &dists {
-        eprintln!("Collecting {}", rd.display_name);
+        log::set_ctx(format!("package {}", rd.display_name));
+        diagln!("Collecting {}", rd.display_name);
         if rd.local_path.is_none() {
             if let Some(lnk) = &rd.link {
                 if lnk.is_sdist() {
                     sl.push(lnk.clone());
                 } else {
                     if e.cache.has_wheel(&lnk.filename) {
-                        eprintln!("  Using cached {}", lnk.filename);
+                        diagln!("  Using cached {}", lnk.filename);
                     }
                     wl.push(lnk.clone());
                 }
@@ -2181,25 +2236,27 @@ fn cmd_uninstall(c: &Cli, a: &UninstallArgs) -> Result<i32> {
         match metadata::find_installed(nm, &ipaths)? {
             None => warn(&format!("Skipping {nm} as it is not installed.")),
             Some(d) => {
-                eprintln!(
+                diagln!(
                     "Found existing installation: {} {}",
-                    d.display_name, d.version
+                    d.display_name,
+                    d.version
                 );
-                eprintln!("    Uninstalling {}-{}:", d.display_name, d.version);
+                diagln!("    Uninstalling {}-{}:", d.display_name, d.version);
                 if a.dry_run {
                     let files = metadata::installed_files(&d)?;
-                    eprintln!("      Would remove:");
+                    diagln!("      Would remove:");
                     for f in files.iter().take(10) {
-                        eprintln!("        {f}");
+                        diagln!("        {f}");
                     }
                     if files.len() > 10 {
-                        eprintln!("        ... and {} more", files.len() - 10);
+                        diagln!("        ... and {} more", files.len() - 10);
                     }
                 } else {
                     ins.uninstall(&d, false)?;
-                    eprintln!(
+                    diagln!(
                         "      Successfully uninstalled {}-{}",
-                        d.display_name, d.version
+                        d.display_name,
+                        d.version
                     );
                 }
             }
@@ -2463,7 +2520,7 @@ fn cmd_check(c: &Cli) -> Result<i32> {
     let e = boot(c, &IdxArgs::default(), None, &TargetSpec::default())?;
     let paths = installed_paths(&e.info, None, false)?;
     let ds = metadata::list_installed(&paths)?;
-    let issues = check_requirements(&ds);
+    let issues = check_requirements(&ds, &e.menv);
     if issues.is_empty() {
         println!("No broken requirements found.");
         return Ok(0);
@@ -2771,7 +2828,10 @@ fn pat_match(pat: &str, s: &str) -> bool {
 fn cmd_index(c: &Cli, a: &IndexArgs) -> Result<i32> {
     match &a.cmd {
         IndexCmd::Versions(v) => {
-            let e = boot(c, &v.idx, None, &TargetSpec::default())?;
+            // 与 download/install/wheel 同一套目标 tag：给 --platform 等时列的是该平台的可用版本
+            let t = TargetSpec::of_install(&v.tgt);
+            log::set_ctx(format!("package {}", v.package));
+            let e = boot(c, &v.idx, None, &t)?;
             let resv = make_resolver(
                 &e,
                 &[],
@@ -2969,6 +3029,7 @@ fn cmd_lock(c: &Cli, a: &LockArgs) -> Result<i32> {
         ..Default::default()
     };
     let resv = make_resolver(&e, &inst, opts);
+    set_req_ctx(&roots);
     let dists = match resv.resolve(&roots) {
         Ok(d) => d,
         Err(err) => return Err(resolve_fail(&resv, &roots, err)),
@@ -3187,14 +3248,23 @@ fn cmd_debug(c: &Cli, a: &DebugArgs) -> Result<i32> {
     println!("soabi: {}", e.info.soabi.clone().unwrap_or_default());
     println!("ext_suffix: {}", e.info.ext_suffix);
     println!("in_venv: {}", e.info.in_venv);
-    let top: Vec<String> = e
-        .tags
-        .ranked()
-        .iter()
-        .take(10)
-        .map(|t| t.as_str())
-        .collect();
-    println!("supported tags (top 10): {}", top.join(", "));
+    // -v 时列全部兼容 tag，格式对齐 pip debug --verbose
+    if c.verbose > 0 {
+        let all = e.tags.ranked();
+        println!("Compatible tags: {}", all.len());
+        for t in all {
+            println!("  {}", t.as_str());
+        }
+    } else {
+        let top: Vec<String> = e
+            .tags
+            .ranked()
+            .iter()
+            .take(10)
+            .map(|t| t.as_str())
+            .collect();
+        println!("supported tags (top 10): {}", top.join(", "));
+    }
     if a.list_installed {
         println!("--- installed ---");
         let paths = installed_paths(&e.info, None, false)?;
@@ -3413,6 +3483,7 @@ fn missing(st: &MirrorStore, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::pep425::Tag;
 
     #[test]
     fn human_units() {
@@ -3746,5 +3817,73 @@ mod tests {
         for c in cases {
             Cli::try_parse_from(&c).unwrap_or_else(|e| panic!("{c:?}: {e}"));
         }
+    }
+
+    /// 本机解释器 fixture（cp312 / win_amd64）
+    fn test_info() -> InterpInfo {
+        InterpInfo {
+            executable: "python".to_string(),
+            version: "3.12.7".to_string(),
+            major: 3,
+            minor: 12,
+            micro: 7,
+            implementation: "cpython".to_string(),
+            soabi: Some("cp312-win_amd64".to_string()),
+            ext_suffix: ".cp312-win_amd64.pyd".to_string(),
+            ext_suffixes: vec![".cp312-win_amd64.pyd".to_string()],
+            platform: "win-amd64".to_string(),
+            machine: "AMD64".to_string(),
+            sys_platform: "win32".to_string(),
+            os_name: "nt".to_string(),
+            purelib: String::new(),
+            platlib: String::new(),
+            scripts: String::new(),
+            include: String::new(),
+            data: String::new(),
+            prefix: String::new(),
+            base_prefix: String::new(),
+            in_venv: false,
+            glibc: None,
+            gil_disabled: false,
+            debug: false,
+            abiflags: String::new(),
+            sys_path: Vec::new(),
+            py_version_nodot: "312".to_string(),
+        }
+    }
+
+    /// 不给目标限制时用本机 tag
+    #[test]
+    fn target_tags_default_is_local() {
+        let ts = TargetSpec::default().tags(&test_info());
+        assert!(ts.supports(&Tag::new("cp312", "cp312", "win_amd64")));
+        assert!(!ts.supports(&Tag::new("cp38", "abi3", "manylinux2014_x86_64")));
+    }
+
+    /// --platform/--python-version 走与 install 同一套目标 tag：本机装不上的平台也能列
+    #[test]
+    fn target_tags_filter_by_platform() {
+        let info = test_info();
+        let tgt = TargetSpec {
+            plat: Some("manylinux2014_x86_64".to_string()),
+            py: Some("3.8".to_string()),
+            ..Default::default()
+        };
+        let ts = tgt.tags(&info);
+        assert!(ts.supports(&Tag::new("cp38", "abi3", "manylinux2014_x86_64")));
+        assert!(ts.supports(&Tag::new("cp38", "cp38", "manylinux_2_17_x86_64")));
+        assert!(ts.supports(&Tag::new("py3", "none", "any")));
+        // 本机档位不再出现
+        assert!(!ts.supports(&Tag::new("cp312", "cp312", "win_amd64")));
+        assert!(!ts.supports(&Tag::new("cp39", "abi3", "manylinux2014_x86_64")));
+    }
+
+    #[test]
+    fn glibc_parsing() {
+        assert_eq!(glibc_of("manylinux1_x86_64"), Some((2, 5)));
+        assert_eq!(glibc_of("manylinux2010_i686"), Some((2, 12)));
+        assert_eq!(glibc_of("manylinux2014_aarch64"), Some((2, 17)));
+        assert_eq!(glibc_of("manylinux_2_28_x86_64"), Some((2, 28)));
+        assert_eq!(glibc_of("linux_x86_64"), None);
     }
 }

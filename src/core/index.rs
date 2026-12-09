@@ -5,7 +5,9 @@
 // ureq 没法按 host 跳过证书校验，这里退化成 scheme 处理，不会因此 panic。
 
 use crate::core::error::{Result, RipError};
+use crate::core::log;
 use crate::core::tls::{self, TlsOptions};
+use crate::{diagln, diagwarn};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -90,6 +92,8 @@ pub struct IndexConfig {
     pub quiet: bool,
     pub user_agent: String,
     pub proxy: Option<String>,
+    /// no_proxy/NO_PROXY：命中这些域名后缀就不走代理
+    pub no_proxy: Vec<String>,
     /// 下载并发度；<=1 为经典单线程
     pub jobs: usize,
     /// TLS 信任选项：系统信任库 + --cert/--client-cert/--trusted-host
@@ -109,6 +113,7 @@ impl Default for IndexConfig {
             quiet: false,
             user_agent: format!("rip/{}", env!("CARGO_PKG_VERSION")),
             proxy: None,
+            no_proxy: Vec::new(),
             jobs: 8,
             tls: TlsOptions::default(),
         }
@@ -118,20 +123,42 @@ impl Default for IndexConfig {
 pub struct IndexClient {
     cfg: IndexConfig,
     agent: ureq::Agent,
+    /// 配了代理且给了 no_proxy 时才建的无代理 agent，命中豁免的请求用它
+    direct: Option<ureq::Agent>,
     cache: Cache,
 }
 
 impl IndexClient {
     pub fn new(cfg: IndexConfig) -> IndexClient {
         let agent = build_agent(&cfg);
+        let direct = build_direct(&cfg);
         let cache = Cache::open_root(cfg.no_cache, None);
-        IndexClient { cfg, agent, cache }
+        IndexClient {
+            cfg,
+            agent,
+            direct,
+            cache,
+        }
     }
 
     /// 复用调用方已解析好的缓存（--cache-dir 生效路径）
     pub fn with_cache(cfg: IndexConfig, cache: Cache) -> IndexClient {
         let agent = build_agent(&cfg);
-        IndexClient { cfg, agent, cache }
+        let direct = build_direct(&cfg);
+        IndexClient {
+            cfg,
+            agent,
+            direct,
+            cache,
+        }
+    }
+
+    /// 按目标 URL 选 agent：命中 no_proxy 时不走代理
+    fn agent_for(&self, url: &str) -> &ureq::Agent {
+        match &self.direct {
+            Some(a) if proxy_bypass(&self.cfg.no_proxy, url) => a,
+            _ => &self.agent,
+        }
     }
 
     pub fn cfg(&self) -> &IndexConfig {
@@ -170,7 +197,7 @@ impl IndexClient {
                 Ok(None) => {
                     ok += 1;
                     if !self.cfg.quiet {
-                        eprintln!("  no project {c} on {base}");
+                        diagln!("  no project {c} on {base}");
                     }
                 }
                 Err(e) => bad.push((base, brief(&e.to_string()))),
@@ -178,7 +205,7 @@ impl IndexClient {
         }
         if !self.cfg.quiet {
             for (u, w) in &bad {
-                eprintln!("WARNING: {u}: {w}");
+                diagwarn!("WARNING: {u}: {w}");
             }
         }
         if ok == 0 && !bad.is_empty() {
@@ -236,9 +263,9 @@ impl IndexClient {
         if let Some(r) = lnk.yanked.as_deref() {
             if !self.cfg.quiet {
                 if r.is_empty() {
-                    eprintln!("WARNING: {fname} is yanked");
+                    diagwarn!("WARNING: {fname} is yanked");
                 } else {
-                    eprintln!("WARNING: {fname} is yanked: {r}");
+                    diagwarn!("WARNING: {fname} is yanked: {r}");
                 }
             }
         }
@@ -367,7 +394,7 @@ impl IndexClient {
             return false;
         }
         if !self.cfg.quiet {
-            eprintln!("  Downloading {fname} ({})", human(sz));
+            diagln!("  Downloading {fname} ({})", human(sz));
         }
         *said = true;
         let step = sz.div_ceil(nw as u64);
@@ -447,7 +474,7 @@ impl IndexClient {
         p: &Path,
     ) -> std::result::Result<(), String> {
         let req = self
-            .agent
+            .agent_for(&lnk.url)
             .get(&lnk.url)
             .set("Range", &format!("bytes={a}-{b}"));
         let r = match req.call() {
@@ -473,7 +500,12 @@ impl IndexClient {
                 return None;
             }
         }
-        let r = match self.agent.get(&lnk.url).set("Range", "bytes=0-0").call() {
+        let r = match self
+            .agent_for(&lnk.url)
+            .get(&lnk.url)
+            .set("Range", "bytes=0-0")
+            .call()
+        {
             Ok(r) => r,
             Err(_) => return None,
         };
@@ -527,8 +559,14 @@ impl IndexClient {
     #[cfg(test)]
     fn with_root(cfg: IndexConfig, root: PathBuf) -> IndexClient {
         let agent = build_agent(&cfg);
+        let direct = build_direct(&cfg);
         let cache = Cache::open_at(root, cfg.no_cache);
-        IndexClient { cfg, agent, cache }
+        IndexClient {
+            cfg,
+            agent,
+            direct,
+            cache,
+        }
     }
 
     /// 拉一个索引页并解析；本地不存在或 404 返回 None
@@ -601,7 +639,8 @@ impl IndexClient {
     where
         F: FnMut(u16, &str, Option<u64>),
     {
-        let mut req = self.agent.get(url);
+        log::set_ctx(format!("url {url}"));
+        let mut req = self.agent_for(url).get(url);
         if let Some(a) = accept {
             req = req.set("Accept", a);
         }
@@ -656,8 +695,8 @@ impl IndexClient {
             match self.try_once(&lnk.url, None, |st, _, cl| {
                 if !quiet && !said && (200..300).contains(&st) {
                     match cl.or(hint) {
-                        Some(sz) => eprintln!("  Downloading {fname} ({})", human(sz)),
-                        None => eprintln!("  Downloading {fname}"),
+                        Some(sz) => diagln!("  Downloading {fname} ({})", human(sz)),
+                        None => diagln!("  Downloading {fname}"),
                     }
                 }
             }) {
@@ -726,6 +765,19 @@ struct Resp {
 }
 
 fn build_agent(cfg: &IndexConfig) -> ureq::Agent {
+    build_agent_opt(cfg, true)
+}
+
+/// 无代理的同配置 agent（no_proxy 命中的请求走它）
+fn build_direct(cfg: &IndexConfig) -> Option<ureq::Agent> {
+    if cfg.proxy.is_some() && !cfg.no_proxy.is_empty() {
+        Some(build_agent_opt(cfg, false))
+    } else {
+        None
+    }
+}
+
+fn build_agent_opt(cfg: &IndexConfig, use_proxy: bool) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(cfg.timeout.max(1)))
         .user_agent(&cfg.user_agent);
@@ -737,17 +789,103 @@ fn build_agent(cfg: &IndexConfig) -> ureq::Agent {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .filter(|_| use_proxy)
     {
         match ureq::Proxy::new(p) {
             Ok(px) => b = b.proxy(px),
             Err(e) => {
                 if !cfg.quiet {
-                    eprintln!("WARNING: bad proxy {p}: {e}");
+                    diagwarn!("WARNING: bad proxy {p}: {e}");
                 }
             }
         }
     }
     b.build()
+}
+
+/// 代理优先级：--proxy > RIP_PROXY/PIP_PROXY > HTTPS_PROXY > HTTP_PROXY > ALL_PROXY（大小写都认）
+pub fn env_proxy() -> Option<String> {
+    for k in [
+        "RIP_PROXY",
+        "rip_proxy",
+        "PIP_PROXY",
+        "pip_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// no_proxy/NO_PROXY 的逗号分隔条目（Windows 上环境变量名不区分大小写，查一次即可）
+pub fn env_no_proxy() -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for k in ["no_proxy", "NO_PROXY"] {
+        if let Ok(s) = std::env::var(k) {
+            for e in s.split(',') {
+                let e = e.trim().to_string();
+                if !e.is_empty() && !v.contains(&e) {
+                    v.push(e);
+                }
+            }
+        }
+    }
+    v
+}
+
+/// URL 是否命中 no_proxy：`*` 全豁免；条目可带端口；域名按标签边界做后缀匹配（curl 规则）
+pub fn proxy_bypass(no_proxy: &[String], url: &str) -> bool {
+    if no_proxy.is_empty() {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let Some(h) = u.host_str() else {
+        return false;
+    };
+    let host = h
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    let port = u.port_or_known_default();
+    for raw in no_proxy {
+        let e = raw.trim().to_ascii_lowercase();
+        if e.is_empty() {
+            continue;
+        }
+        if e == "*" {
+            return true;
+        }
+        let (name, want) = match e.rsplit_once(':') {
+            Some((n, ps)) if !ps.is_empty() && ps.chars().all(|c| c.is_ascii_digit()) => {
+                (n.to_string(), ps.parse::<u16>().ok())
+            }
+            _ => (e.clone(), None),
+        };
+        let name = name.trim_start_matches('.').to_string();
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(w) = want {
+            if port != Some(w) {
+                continue;
+            }
+        }
+        if host == name || host.ends_with(&format!(".{name}")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 信任配置优先级：显式 TLS 选项 > 系统信任库 > ureq 内置根
@@ -764,7 +902,7 @@ fn tls_conf(cfg: &IndexConfig) -> Option<Arc<rustls::ClientConfig>> {
         Ok(None) => tls::default_config(),
         Err(e) => {
             if !cfg.quiet {
-                eprintln!("WARNING: ignoring TLS options: {}", brief(&e.to_string()));
+                diagwarn!("WARNING: ignoring TLS options: {}", brief(&e.to_string()));
             }
             tls::default_config()
         }
@@ -1886,5 +2024,104 @@ mod tests {
         println!("downloaded {} bytes -> {} ({})", n, p.display(), human(n));
         assert_eq!(sha256_file(&p).unwrap(), link_sha256(l).unwrap());
         assert!(c.cache.has_wheel(&l.filename));
+    }
+
+    fn np(s: &str) -> Vec<String> {
+        s.split(',').map(|x| x.trim().to_string()).collect()
+    }
+
+    /// no_proxy 命中规则：全豁免、后缀、端口、前导点
+    #[test]
+    fn no_proxy_rules() {
+        assert!(proxy_bypass(
+            &np("example.com"),
+            "https://example.com/simple/"
+        ));
+        assert!(proxy_bypass(
+            &np("example.com"),
+            "https://pypi.example.com/simple/"
+        ));
+        assert!(proxy_bypass(
+            &np(".example.com"),
+            "https://a.b.example.com/x"
+        ));
+        assert!(proxy_bypass(&np("*"), "https://anything.invalid/x"));
+        // 不能把 notexample.com / example.com.evil.org 当成命中
+        assert!(!proxy_bypass(
+            &np("example.com"),
+            "https://notexample.com/x"
+        ));
+        assert!(!proxy_bypass(
+            &np("example.com"),
+            "https://example.com.evil.org/x"
+        ));
+        assert!(!proxy_bypass(&np("example.com"), "https://other.org/x"));
+        // 条目带端口时要比端口；URL 没写端口按 scheme 默认端口算
+        assert!(proxy_bypass(
+            &np("127.0.0.1"),
+            "http://127.0.0.1:8080/simple/"
+        ));
+        assert!(proxy_bypass(
+            &np("127.0.0.1:8080"),
+            "http://127.0.0.1:8080/simple/"
+        ));
+        assert!(!proxy_bypass(
+            &np("127.0.0.1:9999"),
+            "http://127.0.0.1:8080/simple/"
+        ));
+        assert!(proxy_bypass(
+            &np("pypi.org:443"),
+            "https://pypi.org/simple/"
+        ));
+        assert!(!proxy_bypass(&[], "https://example.com/x"));
+        assert!(!proxy_bypass(&np("example.com"), "not a url"));
+    }
+
+    /// 代理环境变量优先级与大小写
+    #[test]
+    fn proxy_env_priority() {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = [
+            "RIP_PROXY",
+            "rip_proxy",
+            "PIP_PROXY",
+            "pip_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "no_proxy",
+            "NO_PROXY",
+        ];
+        let old: Vec<(&str, Option<String>)> =
+            keys.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in keys {
+            std::env::remove_var(k);
+        }
+        assert_eq!(env_proxy(), None);
+        std::env::set_var("ALL_PROXY", "http://all:1");
+        assert_eq!(env_proxy().as_deref(), Some("http://all:1"));
+        std::env::set_var("HTTP_PROXY", "http://http:2");
+        assert_eq!(env_proxy().as_deref(), Some("http://http:2"));
+        std::env::set_var("HTTPS_PROXY", "http://https:3");
+        assert_eq!(env_proxy().as_deref(), Some("http://https:3"));
+        std::env::set_var("PIP_PROXY", "http://pip:4");
+        assert_eq!(env_proxy().as_deref(), Some("http://pip:4"));
+        std::env::set_var("RIP_PROXY", "http://rip:5");
+        assert_eq!(env_proxy().as_deref(), Some("http://rip:5"));
+        // 小写形式同样认
+        std::env::set_var("rip_proxy", "http://lower:6");
+        assert_eq!(env_proxy().as_deref(), Some("http://lower:6"));
+        std::env::set_var("no_proxy", "a.com, b.com");
+        assert_eq!(env_no_proxy(), np("a.com,b.com"));
+        for (k, v) in old {
+            match v {
+                Some(x) => std::env::set_var(k, x),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }

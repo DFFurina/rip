@@ -1,8 +1,12 @@
 // CLI 层：参数定义与入口
 pub mod handlers;
 
+use crate::core::error::RipError;
+use crate::core::log;
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
+
+const VER: &str = env!("CARGO_PKG_VERSION");
 
 /// 子命令顺序即 help 顺序（与 pip 一致）
 pub const CMDS: [&str; 19] = [
@@ -754,6 +758,9 @@ pub struct VersionsArgs {
     pub json: bool,
     #[command(flatten)]
     pub idx: IdxArgs,
+    /// 与 download/install/wheel 同一套目标平台 tag 过滤
+    #[command(flatten)]
+    pub tgt: TargetArgs,
 }
 
 #[derive(Args, Debug)]
@@ -898,11 +905,82 @@ pub struct HelpArgs {
 /// 入口：解析参数并把错误转成退出码
 pub fn run() -> i32 {
     let cli = Cli::parse();
-    match handlers::dispatch(cli) {
+    let debug = cli.debug;
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(p) = cli.log.as_deref() {
+        if let Err(e) = log::set_file(p) {
+            eprintln!("{e}");
+            return 1;
+        }
+    }
+    if log::is_on() {
+        log::line(&format!("Starting rip {VER} ({})", argv.join(" ")));
+    }
+    let rc = match handlers::dispatch(cli) {
         Ok(rc) => rc,
         Err(e) => {
             eprintln!("{e}");
+            log::err(&e.to_string());
+            if let Some(d) = debug_line(debug, &e) {
+                eprintln!("{d}");
+                log::at("DEBUG", &d);
+            }
             1
         }
+    };
+    if log::is_on() {
+        log::line(&format!("rip exit status {rc}"));
+    }
+    rc
+}
+
+/// --debug 时给失败补的异常上下文行；没开 --debug 返回 None
+pub fn debug_line(debug: bool, e: &RipError) -> Option<String> {
+    if !debug {
+        return None;
+    }
+    Some(format!("DEBUG: {} at {}", kind_of(e), log::ctx()))
+}
+
+/// RipError 变体名
+fn kind_of(e: &RipError) -> &'static str {
+    match e {
+        RipError::Msg(_) => "RipError::Msg",
+        RipError::Io(_) => "RipError::Io",
+        RipError::Http(_) => "RipError::Http",
+        RipError::Parse(_) => "RipError::Parse",
+        RipError::Resolution(_) => "RipError::Resolution",
+        RipError::Other(_) => "RipError::Other",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DEBUG 行只在 --debug 时出现
+    #[test]
+    fn debug_line_only_when_debug() {
+        let e = RipError::Http("ERROR: all indexes failed".to_string());
+        assert!(debug_line(false, &e).is_none());
+        let s = debug_line(true, &e).unwrap();
+        assert!(s.starts_with("DEBUG: RipError::Http at "), "{s}");
+    }
+
+    /// 各变体名齐全，且 --debug 行带出错位置上下文
+    #[test]
+    fn debug_line_kinds_and_ctx() {
+        log::set_ctx("url https://pypi.org/simple/six/");
+        let cases = [
+            (RipError::Msg("m".into()), "RipError::Msg"),
+            (RipError::Parse("p".into()), "RipError::Parse"),
+            (RipError::Resolution("r".into()), "RipError::Resolution"),
+            (RipError::Other(anyhow::anyhow!("o")), "RipError::Other"),
+        ];
+        for (e, k) in cases {
+            let s = debug_line(true, &e).unwrap();
+            assert!(s.starts_with(&format!("DEBUG: {k} at url ")), "{s}");
+        }
+        assert_eq!(kind_of(&RipError::Msg("x".into())), "RipError::Msg");
     }
 }

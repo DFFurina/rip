@@ -21,15 +21,15 @@
 | `pip list` | List installed packages. | `rip list` | ✅ | `columns`/`freeze`/`json` 三种格式，`--outdated`、`--not-required` |
 | `pip show` | Show information about installed packages. | `rip show` | ✅ | `-f/--files`、`--verbose` |
 | `pip freeze` | Output installed packages in requirements format. | `rip freeze` | ✅ | `--all`、`-r/--requirement`、`--exclude-editable` |
-| `pip check` | Verify installed packages have compatible dependencies. | `rip check` | ⚠️ | 校验已安装包的依赖版本冲突；不校验缺失的构建依赖 |
+| `pip check` | Verify installed packages have compatible dependencies. | `rip check` | ✅ | 实测与 pip 24.2 逐行一致：遍历已安装发行版的 `Requires-Dist`，marker 按当前解释器求值（`extra == ...` 的条目因此为假、被跳过，与 pip 的 `get_missing_reqs` 相同），缺失的报 `<name> <ver> requires <dep>, which is not installed.`，版本不满足报 `<name> <ver> has requirement <spec>, but you have <dep> <ver>.`，先报完所有「没装」再报冲突（同 pip 的 `cmd_check` 输出顺序），有任一问题退出 1。构建期依赖（`pyproject.toml` 的 `[build-system] requires`）本来就不在 `Requires-Dist` 里，pip 的 `check` 同样不管——那是 `install --check-build-dependencies` 的职责 |
 | `pip inspect` | Inspect the python environment. | `rip inspect` | ✅ | 字段面与 pip 一致：顶层 `version`/`pip_version`/`installed`/`environment`；`environment` 是 `packaging.markers.default_environment()` 的 11 个键；每个 dist 给 `metadata`（pip 的 `msg_to_json` 规范键）/`metadata_location`/`installer`（有才给）/`requested`（`REQUESTED` 文件存在才给）/`direct_url`（有才给）；`-l/--local` 只留 prefix 下的发行版 |
 | `pip download` | Download packages. | `rip download` | ✅ | `-d/--dest`、`--no-deps`、`--only-binary` |
 | `pip wheel` | Build wheels from your requirements. | `rip wheel` | ✅ | 走 PEP 517 构建 sdist（隔离 venv + 后端钩子），并把 wheel 归档产出到 `-w/--wheel-dir` |
 | `pip hash` | Compute hashes of package archives. | `rip hash` | ✅ | `-a/--algorithm`，默认 `sha256`，输出格式与 pip 相同 |
-| `pip index versions` | Inspect information available from package indexes. | `rip index versions` | ✅ | `--json`、`--pre`、`--index-url`、`--extra-index-url` |
+| `pip index versions` | Inspect information available from package indexes. | `rip index versions` | ✅ | `--json`、`--pre`、`--index-url`、`--extra-index-url`、`--platform`/`--python-version`/`--implementation`/`--abi`（与 download/install/wheel 共用同一套目标 tag 构造：给 `--platform manylinux2014_x86_64 --python-version 3.8` 时列的是该平台可用的版本，不再拿本机 tag 去筛；`--platform` 的架构名按 manylinux/musllinux/linux 前缀剥档位后整体取，`x86_64` 这类带下划线的架构不会被截成 `64`）。仍未对齐：版本列表按 `MAX_VERSIONS = 40` 截断后取最新的若干个，pip 不截断，所以同一包 pip 可能列出上百个版本 |
 | `pip cache` | Inspect and manage pip's wheel cache. | `rip cache` | ⚠️ | `dir`/`info`/`list`/`purge`/`remove`，`--format human|abspath`；缓存目录结构为 rip 自有布局 |
 | `pip config` | Manage local and global configuration. | `rip config` | ✅ | `--list`/`--get`/`--set`/`--unset` 与 `--edit`（`--editor` 或 `$VISUAL`/`$EDITOR`）均已实现；`pip config debug` 的字面形式不支持，用 `rip config --list` 代替 |
-| `pip debug` | Show information useful for debugging. | `rip debug` | ⚠️ | `--verbose` 输出平台/解释器/兼容标签；标签计算为简化版 |
+| `pip debug` | Show information useful for debugging. | `rip debug` | ✅ | `--verbose` 时按 pip `debug --verbose` 的格式列出**全部**兼容 tag（`Compatible tags: N` + 每行一个，两空格缩进）；本机 cp312/win_amd64 为 42 条，与 pip 24.2 的 42 条**数量与顺序完全一致**（cp 14 + py 28）。不加 `--verbose` 时仍是原来的一行 top 10 |
 | `pip completion` | A helper command used for command completion. | `rip completion` | ✅ | `--bash`/`--zsh`/`--fish`/`--powershell` 四种均已实现，脚本列出全部 19 个子命令 |
 | `pip help` | Show help for commands. | `rip help` | ✅ | `rip help <command>` 等价于 `rip <command> --help` |
 | `pip search` | Search PyPI for packages. | `rip search` | ➖ | PyPI 已停用 XML-RPC search，pip 自身调用即报错；rip 只对仍提供该接口的第三方索引可用 |
@@ -46,15 +46,15 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `-v, --verbose` | ✅ | ✅ | 可叠加 3 次 |
 | `-q, --quiet` | ✅ | ✅ | 可叠加 3 次，对应 WARNING/ERROR/CRITICAL |
 | `--version` | ✅ | ✅ | `-V, --version` 由 clap 标准选项提供（配 `propagate_version`，子命令位置同样可用），输出 `rip <版本>` 并退出 0 |
-| `--proxy <proxy>` | ✅ | ⚠️ | 支持 `scheme://[user:passwd@]host:port`；`HTTPS_PROXY` 不回退读取 |
+| `--proxy <proxy>` | ✅ | ✅ | 支持 `scheme://[user:passwd@]host:port`；优先级 `--proxy` > `RIP_PROXY`/`PIP_PROXY` > `HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY` > 配置文件，每个名字的大小写两种写法都认；`no_proxy`/`NO_PROXY` 命中时该请求不走代理。规则见第 4 节「代理与 no_proxy」 |
 | `--timeout <sec>` | ✅ | ✅ | 默认 15 秒 |
 | `--retries <retries>` | ✅ | ✅ | 默认 5 次 |
 | `--no-cache-dir` | ✅ | ✅ | 关闭 HTTP 与 wheel 缓存 |
 | `--cache-dir <dir>` | ✅ | ✅ | 缓存目录 |
 | `--isolated` | ✅ | ✅ | 忽略环境变量与用户配置 |
 | `--require-virtualenv` | ✅ | ✅ | 非虚拟环境直接报错退出 |
-| `--debug` | ✅ | ⚠️ | 与 `-v` 叠加输出，不做异常向外抛出 |
-| `--log <path>` | ✅ | ❌ | 未实现追加日志文件 |
+| `--debug` | ✅ | ✅ | 等价于至少 `-v`（打引导行），并在**任何命令失败**时于 `ERROR: ...` 之后再补一行 `DEBUG: <RipError 变体名> at <出错位置简述>`，stderr 与 `--log` 文件各一份；出错位置取最近一次上下文（URL、wheel 文件名、包名列表、落盘路径），取不到时为 `unknown`。不加 `--debug` 时输出与改造前逐字节相同 |
+| `--log <path>` | ✅ | ✅ | 以**追加**方式写 `--log` 指定的文件，每行 `<YYYY-MM-DD HH:MM:SS,mmm> <LEVEL> <message>`（本地时区，level 为 `INFO`/`WARNING`/`ERROR`/`DEBUG`）。内容是控制台诊断输出的带时间戳副本：`diagln!`/`diagwarn!` 宏（= 原 `eprintln!` + 落盘）覆盖 install/download/wheel/index/mirrors/sdist 的诊断行，子命令启动写 `Starting rip <ver> (<命令行参数>)`、结束写 `rip exit status <rc>`，`ERROR:` 行以 `ERROR` 级别落盘。打不开文件时输出 `ERROR: cannot open log file <path>: <原因>` 并退出 1。**差异**：pip 的日志里还有 `list`/`freeze` 等命令的 stdout 表格（pip 的表格也走 logging），rip 只把 stderr 诊断与错误写进文件，stdout 不进；行首时间戳分隔用空格，pip 24.2 用 `T` 且默认不写 level 字段 |
 | `--no-input` | ✅ | ⚠️ | rip 不交互提问；只影响 `--keyring-provider auto`（给了 `--no-input` 就不查 keyring，对应 pip 的 `use_keyring = prompting or provider not in ["auto","disabled"]`） |
 | `--trusted-host <hostname>` | ✅ | ✅ | 全局选项，19 个子命令全部接受且可重复；允许 http 与自签名/无效 HTTPS 的主机，不做证书链降级；`rip mirror add <name> <url> --trusted-host` 靠它把该源标为可信 |
 | `--cert` / `--client-cert` | ✅ | ✅ | `--cert` 的 PEM CA 包追加进信任根（与系统信任库并用），`--client-cert` 作为客户端证书链交给 TLS 后端；路径读不到时打 `WARNING: ignoring TLS options: …` 后回退默认信任配置，请求照常继续 |
@@ -157,10 +157,10 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 | `download` | `-d, --dest`、`--no-deps`、`--only-binary`、`--no-binary`、`--require-hashes`、`--progress-bar` | ✅ | ✅ | `--no-binary` 命中时下载 sdist 并走 PEP 517 构建成 wheel；`--require-hashes` 要求每条需求 `==` 钉版本，否则报 pip 同款错误并退出 1；`--progress-bar` 接受 `off`/`on`/`raw`（`raw` 等价 `on`） |
 | `wheel` | `-w, --wheel-dir`、`--no-deps`、`-c, --constraint`、`-e, --editable`、`--build-option`、`--no-verify`、`--progress-bar`、`--require-hashes`、`-C, --config-settings` | ✅ | ✅ | `-c` 参与解析但不安装；`-e` 走 PEP 660 可编辑构建，产出 `*-0.editable-py3-none-any.whl`；`--build-option`、`--no-verify` 接受并各打一行 WARNING（pip 已废弃，改用 `-C`）；`--progress-bar`/`--require-hashes` 同 `download` |
 | `hash` | `-a, --algorithm` | ✅ | ✅ | 默认 `sha256` |
-| `index` | `versions`、`--json`、`--pre`、`--platform`、`--python-version` | ✅ | ⚠️ | 只实现 `versions`；`--platform`/`--python-version` 为简化匹配 |
+| `index` | `versions`、`--json`、`--pre`、`--platform`、`--python-version`、`--implementation`、`--abi` | ✅ | ✅ | 只实现 `versions`；四个目标限制选项与 download/install/wheel 共用同一套目标 tag 构造 |
 | `cache` | `dir`、`info`、`list`、`purge`、`remove`、`--format human|abspath` | ✅ | ⚠️ | `--format abspath` 只输出规范化绝对路径（`dir` 一行；`info` 依次给 HTTP 缓存、wheel 缓存、缓存根）；缓存布局与 pip 不通用，不能互相清理 |
 | `config` | `--list`、`--get`、`--set`、`--unset`、`--edit`、`--editor`、`--global`、`--user`、`--site` | ✅ | ✅ | `--edit` 用 `--editor`（未给则 `$VISUAL`/`$EDITOR`）前台调用编辑器，成功退出后打印 `Writing to <path>`；都没有则报 `ERROR: no editor found; set $VISUAL, $EDITOR or pass --editor` 退出 1；`--global`/`--user`/`--site` 语义同 pip |
-| `debug` | `--verbose` | ✅ | ⚠️ | 兼容标签列表为简化计算 |
+| `debug` | `--verbose`、`--platform`、`--python-version`、`--implementation`、`--abi`、`--list-installed` | ✅ | ✅ | `-v` 列出全部兼容 tag；本机 42 条，与 pip 24.2 同数同序 |
 | `uninstall` | `-y, --yes`、`-r, --requirement` | ✅ | ✅ | |
 | `completion` | `--bash`、`--zsh`、`--fish`、`--powershell` | ✅ | ✅ | 四种 shell 全部实现，脚本列出全部 19 个子命令 |
 
@@ -171,6 +171,18 @@ pip 26.3 的命令面共 18 项，其中 `inspect`、`lock`、`completion`、`he
 - `inspect`：键集合与取值与 pip 24.2 逐项对齐（真机三组：全局解释器 110 个包、临时 venv 里 13 个包、手工 `.dist-info`/`.egg-info` 两个包——`metadata` 键集合、dist 键集合、`environment` 11 个键**全部零差异**）。**仍存差异**：JSON 对象键序按字典序输出（serde_json 的 `Map` 是 BTreeMap），pip 保留插入顺序；没有 `direct_url.json` 的 legacy editable 安装，pip 会补一条合成的 `direct_url`（`url` + `dir_info.editable`），rip 不补；顶层不输出 `metadata_version`——pip 24.2 也没有这个顶层键，它在 `metadata.metadata_version` 里，rip 保持一致。
 - `lock`：`dependencies` 用 PEP 751 的表数组写法 `{name = "...", version = "..."}`（任务书里说的「依赖名列表」不是规范形状）；只记录**当前解释器实际选中的那个文件**，同一版本同时有 wheel 与 sdist 时不额外补 sdist；PEP 751 的 sdist 段是单表 `[packages.sdist]`（不是 `[[packages.sdists]]`）；`extras`/`dependency-groups`/`attestation-identities` 不写（单环境单次锁，没有 extras 概念）；`environments` 由目标解释器的 `sys_platform` 推出（`["sys_platform == 'win32'"]`）；`requires-python` 取各包 `>=` 下界的最大值；`upload-time` 索引页不提供，略过。pip 24.2 没有 `lock` 子命令（`ERROR: unknown command "lock"`），所以没有 pip 输出可比对，按 PEP 751 规范实现。
 - `keyring`：`--keyring-provider` 默认 `auto` 但 rip **不探测**，只有显式给出该选项时才在索引 401/403 时查 keyring（避免每条命令多一次请求）；`__token__` 与 `RIP_KEYRING_USERNAME`/`PIP_KEYRING_USERNAME` 是 rip 的扩展，pip 24.2 只认索引 URL 里的用户名，取不到就交互提问（`User for <netloc>:`）；凭据经 URL userinfo 传给 ureq，因此索引相关的 WARNING 会打印带凭据的 URL，pip 会脱敏成 `****`；凭据只注入索引 URL，索引页里若给的是**绝对**的跨主机文件 URL，下载那一步不会带上凭据（pip 按 netloc 复用凭据，能覆盖这种情况）。
+
+### 代理与 no_proxy、--log、--debug、index versions 目标 tag（补全说明）
+
+**代理解析**（`src/cli/handlers.rs` 的 `opts_of` + `src/core/index.rs` 的 `env_proxy`）：命令行 `--proxy` > `RIP_PROXY`/`PIP_PROXY` > `HTTPS_PROXY` > `HTTP_PROXY` > `ALL_PROXY` > 配置文件 `global.proxy`，每个变量名的大写与小写两种写法都认。`--isolated` 下跳过环境变量这一层。代理串交给 `ureq::Proxy::new`，解析失败打一行 `WARNING: bad proxy ...` 后按无代理继续。
+
+**no_proxy**（`env_no_proxy` + `proxy_bypass`）：`no_proxy`/`NO_PROXY` 按逗号切成条目，规则取 curl 常见语义——条目 `*` 全豁免；条目可带端口（`host:port`，URL 没显式写端口时按 scheme 默认端口比较）；前导 `.` 可有可无；域名命中要求**标签边界**，即 `example.com` 命中 `example.com` 与 `pypi.example.com`，不命中 `notexample.com` 与 `example.com.evil.org`。ureq 2 的 `Agent` 不能在单次请求上换代理，命中豁免时改用第二个无代理 agent 发那一条请求。
+
+**--log**（`src/core/log.rs`）：全局 sink 是 `OnceLock<Mutex<Option<File>>>`，导出 `set_file`/`line`/`warn`/`err`/`is_on`；没给 `--log` 时全部是空操作，控制台输出不变。落盘格式 `<YYYY-MM-DD HH:MM:SS,mmm> <LEVEL> <message>`，时间戳取本地时区（Windows 走 `GetLocalTime`），`WARNING:`/`ERROR:` 前缀不重复写进文件（级别已单独成列）。
+
+**--debug**：`cli::debug_line(debug, &e)` 生成 `DEBUG: RipError::<Variant> at <ctx>`，`ctx` 由 `log::set_ctx` 在解析前（待解析包名列表）、`try_once`（请求 URL）、`install_wheel`（wheel 文件名）、解包循环（落盘路径）处更新。
+
+**index versions 目标 tag**：`VersionsArgs` 复用 `TargetArgs`，`cmd_index` 用 `TargetSpec::of_install(&v.tgt)` 建 `Env`，解析器于是按目标 tag 过滤候选。顺带修掉 `set_plat` 的架构名解析：此前按最后一个 `_` 段取架构，`manylinux2014_x86_64` 会被切成 `64`，现在按 `manylinux`/`musllinux`/`linux` 前缀剥掉档位后整体取。
 
 ### pip config 文件选项语义（核查结论）
 
@@ -247,3 +259,12 @@ pip 的 `pip config` **没有 `--file` 选项**，官方只有三个文件作用
 1. `inspect`：同一台机器上 `pip inspect` 与 `rip inspect`（目标同一解释器）用 `json.loads` 解析后逐 dist 比键集合与取值——全局解释器 110 个包、临时 venv 13 个包、手工造的 `.dist-info`（带 `INSTALLER`/`REQUESTED`/`direct_url.json`，含 `dir_info` + `subdirectory`）与只有 `PKG-INFO` 的 `.egg-info` 用 `--path` 对比，三组都零差异（`installer` 只在有 `INSTALLER` 时出现，`requested` 只在 `.dist-info` + `REQUESTED` 时出现，与 pip 的 `installed_with_dist_info` 判定一致）。比对过程中顺带修掉两个 METADATA 解析缺陷：只有空白的行不再被当成头/正文分界（`License:` 这类折叠头里出现「只有空格的行」时，此前会把后面所有头都吞进正文，cycler/kiwisolver/matplotlib 的 `classifier`/`requires_dist`/`project_url` 等全部丢失），折叠头的续行改按 pip 的 `textwrap.dedent("        " + v)` 归一（此前一律去掉续行缩进，非均匀缩进时与 pip 差一个空格）。`--report` 的安装报告也一并核对：条目键集合与 `requests` 的 `metadata` 键集合/取值与 pip 的 `--report` 完全一致。
 2. `lock`：`rip lock -r req1.txt -r req2.txt -o pylock.toml`（12 个包）用 `tomllib` 解析通过，`lock-version`/`created-by`/`requires-python`/`environments`/`[[packages]]`/`[[packages.wheels]]` 齐全；对本地 Basic 认证索引再加一次，`index` 与 wheel `url` 都不含凭据。
 3. `keyring`：起本地 Basic 认证的 PEP 503 索引（配一个记录的假 `keyring` CLI），验证四种情形——不带 keyring 支持时索引 401 导致安装失败且退出码不变；假 keyring 返回正确密码时安装成功（`Successfully installed demo-1.0`）；返回错误密码时仍是 401 失败；`--keyring-provider disabled` 时假 keyring 的调用日志根本不存在。同一索引上跑真 pip 24.2，pip 调的正是 `keyring get http://127.0.0.1:8123/simple/ demo`（服务名去凭据补尾斜杠、用户名取自索引 URL），rip 的命令行与之逐字节一致；不给用户名时 pip 转去交互提问（`User for 127.0.0.1:8123:`）且不查 keyring，rip 则用 `__token__` 兜底（见上节差异）。
+
+**复核记录（0.4.0 补充：--log / --proxy / --debug / index versions 目标 tag / debug -v / check）**：
+
+1. `--log`：`rip --log <tmp>/pipe.log install --target <tmp>/tgt --no-deps six` 写出的文件依次有 `Starting rip 0.4.0 (...)`、`Collecting six`、`Using cached six-1.17.0-py2.py3-none-any.whl`、`Installing collected packages: six`、`Successfully installed six-1.17.0`、`rip exit status 0`，每行带毫秒时间戳；`-v --no-cache-dir` 那次另有 `  Using 8 parallel downloads`、`  Downloading six-1.17.0-py2.py3-none-any.whl (10.8 KB)`、`  Unpacking six-1.17.0-py2.py3-none-any.whl`。再跑一次命令文件行数翻倍（追加）。`--log <不存在的目录>` 输出 `ERROR: cannot open log file <path>: ...` 且退出 1。**不带 `--log` 时输出不变**：与改造前（`git worktree` 取 HEAD 另编一份）逐命令比 stdout+stderr 的 SHA-256 与退出码，`list`/`list --format json`/`freeze`/`show pip`/`config --list`/`check`/`debug`/`cache dir`/`completion --bash`/`mirror list`/`inspect` 十一组全部「相同」。
+2. `--proxy`：起一个记录请求的本地存储转发代理（127.0.0.1:8899），`HTTP_PROXY` 指向它时 `rip index versions proxiedpkg -i http://example.invalid/simple` 成功且代理日志出现 `GET http://example.invalid/simple/proxiedpkg/`；同时给 `NO_PROXY=example.invalid` 时代理日志不再新增，rip 改走直连并因解析失败报错（豁免生效）。`HTTPS_PROXY` 指向同一代理时日志出现 `CONNECT self-signed.example.invalid:443`（HTTPS 走 CONNECT）。`HTTPS_PROXY=http://127.0.0.1:1` 加 `RIP_PROXY=<可用代理>` 仍成功，证明 `RIP_PROXY` 优先于 `HTTPS_PROXY`。
+3. `--debug`：`rip install --no-index nope-pkg-xyz` 默认只打两行 `ERROR:`；加 `--debug` 后多出 `DEBUG: RipError::Msg at requirements [nope-pkg-xyz]`（stderr 与 `--log` 文件各一份）。走网络失败时上下文换成 URL：`DEBUG: RipError::Msg at url http://127.0.0.1:1/simple/nope-pkg-xyz/`。成功的命令（`--debug check`）不产生任何 `DEBUG:` 行。
+4. `index versions` 目标 tag：`rip index versions numpy --only-binary=:all:` 默认给 2.5.5 起的本机可用版本，`--platform manylinux2014_x86_64 --python-version 3.8` 给 1.24.4 起的版本，两边最新版本与全集都不重叠；真 pip 同参数的最新版同样是 1.24.4。
+5. `debug -v`：`Compatible tags: 42`，42 行；`pip debug --verbose` 也是 42 行，逐行比对（首行 `cp312-cp312-win_amd64`、第 14 行 `cp312-none-any`、第 15 行 `py312-none-win_amd64`、末行 `py30-none-any`）顺序一致。
+6. `check`：手工造一个 venv，塞进 `pkga 1.0`（`Requires-Dist: pkbb>=2.0`、`nope`、`missing-setuptools>=1.0; extra=="build"`）与 `pkbb 1.0`；`pip check` 输出两行（缺依赖在前、版本冲突在后）并退出 1，`rip check` 现在逐行一致（此前少报缺失依赖、且两行顺序相反）。干净环境上两边都是 `No broken requirements found.` 且退出 0。
